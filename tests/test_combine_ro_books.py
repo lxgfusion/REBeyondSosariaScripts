@@ -932,9 +932,20 @@ def test_the_live_copy_keeps_the_real_serials(m):
         return
 
     sync = load_tool("sync_serials")
-    text = io.open(live, encoding="utf-8", newline="").read()
+
+    # ENDING-AGNOSTIC ON PURPOSE. The repo copy is LF (.gitattributes pins
+    # `* text=auto eol=lf`) and the DEPLOYED copy is CRLF, which is the
+    # distinction that file's own comment exists to keep. Comparing the two
+    # raw would report every line as drift the moment a checkout normalizes
+    # the repo copy -- the failure this guards against was a real one, seen
+    # by running this suite against an export of HEAD. Flatten both and the
+    # comparison is about the code, which is what it is asking about.
+    def flat(t):
+        return t.replace("\r\n", "\n").replace("\r", "\n")
+
+    text = flat(io.open(live, encoding="utf-8", newline="").read())
     l_before, l_block, l_after = sync.split_block(text, "live copy")
-    shared = io.open(SCRIPT, encoding="utf-8", newline="").read()
+    shared = flat(io.open(SCRIPT, encoding="utf-8", newline="").read())
     s_before, _s_block, s_after = sync.split_block(shared, "shared copy")
 
     check("the live copy has real serials in it",
