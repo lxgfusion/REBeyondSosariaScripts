@@ -1406,6 +1406,334 @@ Upstream's copy is at
 Nothing else in this repository is GPL — the other scripts are separate
 works that happen to share a folder.
 
+## `InventoryDisplay.py`
+
+Target a container and it counts what is inside, then shows it in a gump you
+can page through. It walks the container and every bag inside it to the depth
+in `MAX_DEPTH`, so a chest of bags is one listing rather than a hunt.
+
+### One line per item, with the full total
+
+A stack holds at most 60,000 on this shard, so anything you own a lot of is
+spread across several stacks. Those are added together, which is why a line
+can read 184,000 when no single stack can. The stack count is shown beside the
+total, so the split stays visible rather than being hidden by the sum.
+
+### "The same thing" means graphic plus hue, never the name
+
+Hue is what separates iron from valorite ingots: they share a graphic, and
+their names differ only by a word the server does not always send. Grouping by
+name would also split `iron ingot` from `iron ingots`, which is one thing said
+twice.
+
+The name on the row is read from the **tooltip**, not `Item.Name`, which is
+blank for a great many items. Any leading count is stripped, so
+`60000 iron ingots` becomes `iron ingots`.
+
+### Naming the material
+
+A stack of ingots is called `<amount> ingots` and a stack of boards
+`<amount> board`. Neither names the metal or the wood, so without help five
+rows all read "ingots" and only the icon told them apart. Three things are
+tried, in order:
+
+1. **The tooltip's own material line.** A Mythril ingot stack carries
+   `Mythril` on tooltip line 3 — confirmed by Item Inspector on 2026-08-18 in
+   `resource_order_runner.py`. Plain iron has no such line at all, which is
+   how the default renders.
+2. **A hue table, per graphic.** Boards name their wood nowhere but the hue,
+   and dragon scales do not even do that much. Both tables are lifted from
+   `resource_order_runner.py`, where they were confirmed against this shard's
+   own order book.
+3. **The hue itself, as a suffix.** A material the script does not know still
+   gets a line you can tell from its neighbours, instead of a second row that
+   reads identically to the first.
+
+### Paging is server-side on purpose
+
+One page is drawn at a time and Prev/Next redraw it. UO gumps *can* page
+client-side, with every page built into one window, but that path is not
+exercised anywhere else in this project and cannot be tested offline. This way
+uses only what `omnirunecraft.py` already proves on this shard: a reply button,
+read back through `Gumps.GetGumpData().buttonid`.
+
+### Taking things out
+
+The window also loots, but **nothing moves until you give it somewhere to put
+things.** Press "Set bag" and target a bag — usually one in your own backpack
+— and the title bar then reads `-> <your bag>`. Until it does, every button
+that would move something says so and does nothing.
+
+That is a one-time setup: the bag is remembered per character and picked up
+again next run. Press "Set bag" again any time to change it. `REMEMBER_BAG`
+turns the memory off and `BAG_FILE` is where it lives.
+
+- **Take** pulls that row — every stack of it — into your bag.
+- **Gold + supplies** is one press for everything worth keeping that is not
+  gear: the gold, the gems, the reagents and the scrolls.
+
+**The gold is claimed first, by double-click,** which is how gold is claimed on
+this shard; it is never dragged. Claiming weighs nothing, so it happens while
+the pack is still empty enough to take it — a pack stopped at its weight limit
+stops every drag below it, so the order here is load-bearing rather than
+cosmetic.
+
+## `Imbuer.py`
+
+**You imbue the first item by hand.** That is where the property and its
+intensity get chosen, and this script never chooses either. Leave the imbuing
+menu open, and then for every item in the source bag it presses the menu's
+button, targets the item, reads the journal for the answer, and either moves
+the item to the done bag or tries the same item again.
+
+### The done bag is the progress record
+
+This is the whole reason it exists. An imbued item does not announce itself in
+any way the script can read back later — the property is just another tooltip
+line, and a ring that had Hit Chance Increase before you started looks exactly
+like one that has just been given it.
+
+So "done" is a **place, not a flag.** An item in the done bag is finished; an
+item still in the source bag is not. Stop the script halfway and run it again
+and it resumes exactly where it was, because the bags still say so. Drop the
+one you imbued by hand into the done bag and it is never touched.
+
+### It stops rather than guesses
+
+Every attempt costs ingredients whether it succeeds or fails, and that one
+fact decides the shape of the script.
+
+- **An answer it does not recognise stops the run.** Out of residue, out of
+  essence, a menu that did not open, a message this shard words differently —
+  from inside the script these all look identical, and all of them mean the
+  next attempt is wasted too. It says which item and how far it got.
+- `MAX_ATTEMPTS_PER_ITEM` caps one item and `MAX_ATTEMPTS_PER_RUN` caps the
+  run. Hitting either stops rather than moving on: an item that has failed
+  twenty times running is not unlucky.
+- `PLAN_ONLY` lists what it would work on and spends nothing. Run that first
+  on a bag you have not used before.
+
+### Why it is not the recorded macro
+
+The macro this replaces was two items long, and three things in it do not
+survive being repeated:
+
+- **The serials are one ring each.** The number in a recording is that ring
+  and no other; the next bag of rings has none of those numbers in it. Only
+  the *containers* are stable, which is why the two bags are the only serials
+  configured and every item is found by looking in a bag.
+- **It never reads the answer,** so replaying it imbues each item once and
+  walks away from the ones that failed — which is the entire job.
+- **No pause anywhere.** A recorder replays instantly; the server does not
+  answer instantly, and a drag has roughly a 900ms limit.
+
+### Setup
+
+Run once with `SETUP_MODE = True`. It spends nothing and imbues nothing, and
+prints every gump id open right now (so `IMBUE_GUMP` can be confirmed), what
+is in the bag you target, and a paste-ready CONFIG block. Confirm
+`IMBUE_BUTTON` against your own recording — it is the button *your* hand press
+used. Check `SUCCESS_TEXTS` and `FAIL_TEXTS` against your journal; they are
+matched as lowercase substrings of a whole line, and if the shard words either
+differently the run stops on the first item rather than guessing.
+
+> **This script has never been run in game.** Its first run belongs at
+> `SETUP_MODE = True` to confirm `IMBUE_GUMP`, and the `FAIL_TEXTS` /
+> `STOP_TEXTS` wording has not been read off a live client.
+
+## `NetFarmer.py`
+
+Throws a volley of special fishing nets, burns whatever surfaces, and repeats
+until the pack is empty. It is the AFK fisher's shape with the pole taken out:
+nothing is fished, nothing is looted, nothing walks.
+
+`NETS_PER_VOLLEY` (10) nets go out before it waits for something to come up,
+then it drops Wildfire on what the nets raised — sea serpents, krakens,
+whatever else — and throws the next volley.
+
+### How a net is aimed
+
+`NET_AIM_MODE` picks between two ways:
+
+| Mode | What it does |
+|---|---|
+| `"around"` (default) | In front of you **and behind** you, by coordinate. Twice the water for the same standing spot, which is why it is the default. |
+| `"ahead"` | Straight out along your facing only, with `TargetExecuteRelative` — the exact call the AFK fisher has always used. The fallback if coordinate aim misbehaves. |
+
+`NET_OFFSETS` is `[2, 3, 4, 5, 6, 7]`, the distances from you. Under `"around"`
+those six are used in front and then behind, so **six distances give twelve
+tiles** — which is where a volley of ten fits with two spare for refusals.
+Under `"ahead"` they are forward only, and there must be at least
+`NETS_PER_VOLLEY` of them or the volley comes up short.
+
+### A refused tile costs a double-click, not a net
+
+This is not guesswork: a net thrown at a spot the server will not accept is
+**not consumed** — it stays in your pack — and that refusal is the signal the
+script steers by. A refused tile is written off for the rest of the volley and
+the next offset is tried. A net refused at *every* offset means there is
+nowhere valid around you, and the run stops rather than clicking the same net
+forever.
+
+### What it will not do
+
+It does not move your character, open a corpse, loot, recall, or go to a bank.
+If what comes up is more than you can handle it ends the run at
+`STOP_AT_HEALTH_PCT` rather than running away, **because it cannot run.**
+
+Nets are found by graphic and name, never by serial: each net is its own item
+and is consumed as it is thrown, so a serial would be stale after the first
+throw. There is nothing in the file to fill in. `SETUP_MODE = True` throws
+nothing and prints every item in your pack that could be a net, with graphic,
+hue and name, plus a paste-ready `NET_NAME_WORDS` line.
+
+Wildfire is **Spellweaving** on this shard and is **centred on you** — the
+spell asks for a target and the answer is your own character, not the monster.
+You need the skill, the mana and an arcane focus. To fight some other way,
+change `FIGHT_SPELL` and `FIGHT_SCHOOL` together.
+
+It stops by itself when the nets run out (the point of the script), your health
+falls below `STOP_AT_HEALTH_PCT`, you die, or a net will not throw at any
+offset. It does **not** call `Journal.Clear()` — your journal is left alone.
+
+## `combine_ro_books.py`
+
+Empties several resource order books into one, unattended. One source book is
+emptied completely before the next is touched:
+
+```
+Pull Books 1  ->  Deposit Book  ->  Pull Books 1  ->  ...   (per book)
+Pull Books 2  ->  Deposit Book  ->  Pull Books 2  ->  ...
+```
+
+### One deed per press, and the loop is the mechanism
+
+Resource orders do not stack, so the book hands over exactly one deed per row
+press. The loop is not a slow version of a bulk operation — it is the only
+operation there is. A 450-deed trip is 450 presses, about seven or eight
+minutes, then a recall each way. A book with a few thousand orders in it is an
+evening.
+
+### `takes N` is the number that matters
+
+`takes N` is the smallest of `PULL_BATCH`, the free slots in your pack, and
+what your carry weight allows. A deed is a stone each, so weight usually runs
+out before slots do, and the line says which. Nothing about how much to carry
+is configured — it is worked out live from your own backpack and carry weight.
+
+### It validates before it travels
+
+The run checks every serial and rune name **before it recalls anywhere**, and
+if a rune name does not match it lists what is really in your runebook folder
+and stops. A mistyped rune should not be something you find out an hour in with
+a full pack.
+
+There is **no fallback by graphic**, so a wrong serial means that book is
+skipped and said so, never guessed at. Rune names are matched exactly first and
+as a substring second, so `Pull Books 1` finds the entry the book draws as
+`2. Pull Books 1`; capitals do not matter.
+
+### Setup writes itself
+
+Set `SETUP_MODE = True`, stand next to the book you want everything deposited
+*into*, and run it. It asks you to click that book first, then each book you
+want emptied, reads your backpack's own limits, lists the runes in your
+runebook, and prints a finished config block to paste in. You never have to
+read a serial out of the inspector by hand. Run setup again at your other stop
+if your source books are in more than one place and merge the `PULL_STOPS`
+lines by hand — it can only see the books in front of you.
+
+**Stopping it is safe at any point.** Whatever is in your pack is deposited at
+the start of the next run, before any book is opened, so nothing is stranded
+and no deed is ever thrown away.
+
+## `Resource_Runner_Gumped.py`
+
+**This is the fork that runs.** `resource_order_runner.py` beside it is
+deliberately frozen at `2026-11-13.1` — the finished-order sweep and nothing
+newer — and is the copy to fall back to if this one misbehaves. Everything new
+goes in the gumped file.
+
+What this one has that the frozen copy does not:
+
+- **The status window.** One gump, redrawn in place, carrying the lap, what the
+  run is doing, the finished orders taken and still listed, the deed counts and
+  what is in the chest.
+- **A quiet message area.** Routine lines go to that window's ticker instead of
+  down the left of the screen; warnings and errors still print. Say
+  `status off` to put them all back without stopping the run.
+- **The hand-in reads the pack per deed.** A hand-in puts a reward *and* a
+  replacement order in, and a pack at its item limit does not refuse that — it
+  **drops the reward on the ground.** When there is no room this empties the
+  carried storage, and if that is not enough, recalls to the deposit stops and
+  comes back to carry on. See `HANDIN_ROOM_PER_DEED`.
+
+The frozen copy keeps that overflow bug, and that is what being frozen means:
+it is what was running, and it is there to go back to, not to live in.
+
+### The circuit
+
+```
+Start Fill  ->  RO  ->  Deposit items  ->  Deposit PS  ->  Start Fill
+```
+
+repeated until a lap can fill nothing or `MAX_CYCLES` laps have run. All four
+runes live in the `RO` folder of the account runebook, and it starts with a
+recall, so you can begin anywhere.
+
+0. Bin last lap's reward forges: anything in `TRASH_ITEM_IDS` goes from the
+   pack into the trash bag. An **allowlist**, because that bag deletes what it
+   holds.
+1. Tidy every chest in `CHESTS`, then census them as one pool.
+2. Work out a budget per resource. Ingots and gems leave `KEEP_PER_TYPE`
+   behind; peerless ingredients carry `"keep": 0` and are spendable to the last
+   one, because the obelisks refill them.
+3. Filter the order book to each resource's exact name and pick an order that
+   fits the budget. Resources are worked round-robin and **each lap resumes
+   where the last stopped** — the cap is on withdrawals, so without that
+   rotation nothing past position `MAX_ORDERS_PER_RUN` would ever get a turn.
+4. Withdraw it, fill it by targeting the stack **where it sits in the chest**
+   (nothing is carried), and verify the deed reads as fulfilled.
+5. Recall to RO, find the Resource Gatherer, drag the deeds over, then sweep
+   the pack for any fulfilled deed that got missed and hand that in too.
+   Unfilled deeds are named and left alone.
+6. Empty the rewards: the carried Runecrafting Storage, then Deposit items (the
+   Armory) and Deposit PS (the Ultimate Power Scroll Book), each single-clicked
+   and answered with "Refill From Stock".
+7. Back to Start Fill and round again.
+
+### How a resource is identified
+
+**Ingots and gems by `ItemID` + hue, never by name** — an ingot stack is called
+`<amount> ingots` and says nothing about the metal. Peerless ingredients are
+the other way round: they carry their own name and their graphics are unknown,
+so they match by name. `RESOURCES` holds all 79 names the book uses, harvested
+from all 540 pages by `diag_order_names.py` and ordered by how many orders each
+has.
+
+Confirmed working in game on 2026-07-27. `MAX_ORDERS_PER_RUN` defaults to 5 —
+all of them are filled at the chest and carried on a single recall trip.
+
+## The variant copies — which one actually runs
+
+Several scripts sit beside near-identical siblings. These are the forks the
+work happened in, not improvements on their neighbours, and the names do not
+say which is live. This is that list.
+
+| File | Status |
+|---|---|
+| [`Scripts/AFK Fisher.py`](Scripts/AFK%20Fisher.py) | **The one that runs.** The deployed copy differs from this one only in its serials — 26 lines, all of them `0x00000000` here. |
+| [`Scripts/AFK Fisher (full rewrite).py`](Scripts/AFK%20Fisher%20(full%20rewrite).py) | A rewrite that is *not* deployed. Stores into two keys instead of one and answers context menus **by label** rather than by a hardcoded position. |
+| [`Scripts/Resource_Runner_Gumped.py`](Scripts/Resource_Runner_Gumped.py) | **The one that runs** for resource orders — see its section above. |
+| [`Scripts/resource_order_runner.py`](Scripts/resource_order_runner.py) | Frozen at `2026-11-13.1` as the fallback. Keeps the hand-in overflow bug on purpose. |
+| [`Scripts/resource_order_runner2.py`](Scripts/resource_order_runner2.py), [`3`](Scripts/resource_order_runner3.py) | Two further lines of the same work, 7,310 lines apart from each other. Neither is deployed. |
+| [`Scripts/harvest_runner2.py`](Scripts/harvest_runner2.py) | A 3,142-line line of harvest work. |
+| [`Scripts/harvest_runner3).py`](Scripts/harvest_runner3%29.py) | **The same file as `harvest_runner2.py` except for one line** — `WOOD_STORAGE_SERIAL`, `0x4247B87B` against `0x4290200A`. A per-character copy, not a newer version; verified by diffing the two rather than inferred from the name. |
+
+`harvest_runner3).py` has an unbalanced paren in its filename. It is kept under
+the name it has, because that name is what any note or path referring to it
+says — worth renaming, but that is a decision rather than a cleanup.
+
 ## Diagnosing a job that fails
 
 Set `DIAGNOSTIC_MODE = True` at the top of
@@ -1489,7 +1817,7 @@ from the implementation.
   call-out matching, any-caller-triggers behaviour, single-fire per chant, and
   vendor-table validation.
 - `test_resource_order_runner.py` — 1637 checks, run against `Resource_Runner_Gumped.py` (the copy that is run) and pinning `resource_order_runner.py` beside it: every definition the two share must be byte-identical, with an allowlist that has to say why. The rest: hue-keyed stock, the per-metal reserve, row/button pairing including the amt-0 row that opens every page, deed tooltip parsing, the pack budget against the growth each hand-in causes, finished orders outranking new fills — every batch cashed before anything is filled, and a lap that still has a deed in the pack filling nothing at all — the finished-order sweep (one filter press per sweep, a row taken although its Completed cell never arrived, the pack rather than `MAX_ORDERS_PER_RUN` as its ceiling), the rough-stone count (credited as it arrives, banked before anything empties the pack, and never twice for a stack that merged), the status window (nothing drawn outside it at the widest content it can hold, and a window that cannot be drawn turning itself off and giving the messages back), and the hand-in's per-deed pack check with its trip home.
-- `test_combine_ro_books.py` — 171 checks on the book combiner. Half that
+- `test_combine_ro_books.py` — 172 checks on the book combiner. Half that
   script is carried verbatim from `resource_order_runner.py`, so the first
   test diffs every shared definition and fails on drift, with an allowlist
   that has to say why. The rest: books resolved by serial only and never by
@@ -1502,7 +1830,7 @@ from the implementation.
   pasteable, it moves nothing (checked by AST), and the shared copy of the
   script carries no real serial - that last rule is shared with
   `tools/sync_serials.py` rather than written twice.
-- `test_afk_fisher.py` — 279 checks on the fisher: the storage key answered by the
+- `test_afk_fisher.py` — 298 checks on the fisher: the storage key answered by the
   NAME of its menu entry rather than by position, one press or two, cutting the
   big fish that lands on the ground against the marlin that lands in the pack,
   the stale-backpack-snapshot ordering that made cutting look broken, and the

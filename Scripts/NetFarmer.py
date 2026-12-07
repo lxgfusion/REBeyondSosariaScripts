@@ -1,7 +1,11 @@
 """NetFarmer - throws special fishing nets and burns what surfaces.
 
-    throw 4 nets, each at a different spot  ->  wait for something to come up
-    ->  Wildfire until it is dead  ->  repeat until the pack is empty
+    throw a volley, each net at a different spot  ->  wait for something
+    to come up  ->  Wildfire until it is dead  ->  repeat until the pack is
+    empty
+
+NETS_PER_VOLLEY nets go out before it waits. Where they land is NET_AIM_MODE's
+business, below.
 
 The same shape as the AFK fisher with the pole taken out: nothing is fished,
 nothing is looted, nothing walks. It stands still, throws a volley of nets,
@@ -17,10 +21,17 @@ running away, because it cannot run.
 SETUP - read this once, it is short
 -----------------------------------------------------------------------------
 
-1.  STAND WHERE YOU CAN THROW A NET, FACING OPEN WATER. On a boat, or on a
-    dock. Every net is aimed straight AHEAD OF YOUR FACING, at one of the
-    distances in NET_OFFSETS - exactly the way the fishing script casts a
-    line. Face the water and the whole volley lands on water.
+1.  STAND WHERE YOU CAN THROW A NET, WITH OPEN WATER AROUND YOU. On a boat,
+    or on a dock. Every net is aimed at one of the distances in NET_OFFSETS,
+    and NET_AIM_MODE decides from where:
+
+        "around"  (the default) in FRONT of you and BEHIND you, by
+                  coordinate - twice the water for the same standing spot, so
+                  the water BEHIND you has to be open too.
+        "ahead"   straight out along your facing only, with
+                  TargetExecuteRelative - exactly the way the fishing script
+                  casts a line. Under this one, face the water and the whole
+                  volley lands on water.
 
 2.  PUT THE NETS IN YOUR BACKPACK. Nothing else is needed. They are found by
     graphic and name, never by serial: every net is its own item with its own
@@ -44,11 +55,17 @@ HOW "A DIFFERENT VALID LOCATION" IS FOUND
 It is not guessed. A net thrown at a spot the server will not accept is NOT
 consumed - it stays in your pack - and that is the signal this uses.
 
-Each net in a volley starts at a different distance from NET_OFFSETS, so four
-nets land on four different tiles. If a spot is refused, the net is still in
-the pack, so the next offset is tried instead. A net that is refused at every
-offset means there is nowhere valid in front of you, and the run stops rather
-than clicking the same net for ever.
+Each net in a volley starts at a different place, so the volley lands on that
+many different tiles. Under "around" the NET_OFFSETS distances are used in
+front and then behind, so six distances carry twelve tiles and a volley of ten
+has two spare for refusals; under "ahead" they are forward only, and there
+must be at least NETS_PER_VOLLEY of them or the volley comes up short.
+
+If a spot is refused, the net is still in the pack, so that tile is written
+off for the rest of the volley and the next one is tried - a refusal costs a
+double-click, not a net. A net that is refused at EVERY place means there is
+nowhere valid around you, and the run stops rather than clicking the same net
+for ever.
 
 -----------------------------------------------------------------------------
 USE
