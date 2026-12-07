@@ -1408,15 +1408,33 @@ works that happen to share a folder.
 
 ## `InventoryDisplay.py`
 
-Target a container and it counts what is inside, then shows it in a gump you
-can page through. It walks the container and every bag inside it to the depth
-in `MAX_DEPTH`, so a chest of bags is one listing rather than a hunt.
+Target a container — a chest, a bag or a corpse — and it counts what is inside
+and shows it in a gump you can page through. It walks the container and every
+bag inside it to the depth in `MAX_DEPTH`, so a chest of bags is one listing
+rather than a hunt.
+
+**Reading was all it did before 2026-11-25, and all it does until you press one
+of the buttons below.** Counting never moves anything.
+
+### Two modes, and the button on the sort line swaps them
+
+| Mode | What a row is |
+|---|---|
+| `inventory` | One line per *kind* of thing, stacks folded and totalled. What a storage chest wants: `60,000 iron ingots`, not 60,000 lines. The mode it has always had. |
+| `treasure` | Every weapon, armour, clothing and jewellery piece gets a **line of its own**, so each can be hovered, read and taken by itself. |
+
+Treasure mode exists because **two kryss of the same graphic are not the same
+item** — one may be a relic, and a folded line can only ever show one of them.
+Everything else still folds in both modes, or a treasure chest would open as
+three hundred lines of scroll. `START_MODE` is where a run begins, and
+`CORPSE_MODE` (`treasure`) is what stepping to a corpse switches to, because a
+corpse drops individual pieces of kit and folding two of them loses one.
 
 ### One line per item, with the full total
 
 A stack holds at most 60,000 on this shard, so anything you own a lot of is
-spread across several stacks. Those are added together, which is why a line
-can read 184,000 when no single stack can. The stack count is shown beside the
+spread across several stacks. Those are added together, which is why a line can
+read 184,000 when no single stack can. The stack count is shown beside the
 total, so the split stays visible rather than being hidden by the sum.
 
 ### "The same thing" means graphic plus hue, never the name
@@ -1449,34 +1467,74 @@ tried, in order:
    gets a line you can tell from its neighbours, instead of a second row that
    reads identically to the first.
 
-### Paging is server-side on purpose
+### The Keep column, and what it is for
 
-One page is drawn at a time and Prev/Next redraw it. UO gumps *can* page
-client-side, with every page built into one window, but that path is not
-exercised anywhere else in this project and cannot be tested offline. This way
-uses only what `omnirunecraft.py` already proves on this shard: a reply button,
-read back through `Gumps.GetGumpData().buttonid`.
+Each row names the grade read off its tooltip — `Blessed`, the relic tiers, the
+epics, the artifacts and the magic-item ladder — and with `COLOUR_BY_GRADE` the
+whole row takes that band's colour. In a chest of mostly trash that colour is
+the only thing you need to look at. The bands live in `GRADE_BANDS`, and
+`VALUE_PRIZES` catches the pieces that carry no grade word at all and have to be
+recognised by a property's **value** instead.
+
+**Hover a row's name** and the item's own tooltip appears — every property line
+the server sent, which is where the grade was read from in the first place. It
+costs no extra reading, because the tooltip was already fetched to name the row.
+`TOOLTIP_ON_HOVER` turns it off.
 
 ### Taking things out
 
-The window also loots, but **nothing moves until you give it somewhere to put
-things.** Press "Set bag" and target a bag — usually one in your own backpack
-— and the title bar then reads `-> <your bag>`. Until it does, every button
-that would move something says so and does nothing.
+**Nothing moves until you give it somewhere to put things.** Press "Set bag"
+and target a bag — usually one in your own backpack — and the title bar then
+reads `-> <your bag>`. Until it does, every button that would move something
+says so and does nothing. That is a one-time setup: the bag is remembered per
+character and picked up again next run, and a remembered serial is re-checked
+as a container before it is used, because the server reuses serials.
+`REMEMBER_BAG` turns the memory off and `BAG_FILE` is where it lives.
 
-That is a one-time setup: the bag is remembered per character and picked up
-again next run. Press "Set bag" again any time to change it. `REMEMBER_BAG`
-turns the memory off and `BAG_FILE` is where it lives.
-
-- **Take** pulls that row — every stack of it — into your bag.
-- **Gold + supplies** is one press for everything worth keeping that is not
-  gear: the gold, the gems, the reagents and the scrolls.
+| Button | What it takes |
+|---|---|
+| **Take** (on a row) | That row — every stack of it. |
+| **Gold + supplies** | One press for everything worth keeping that is not gear: the gold, the gems, the reagents and the scrolls. |
+| **All but scrolls** | The one-press treasure button: the gold, then everything that is *not* a spell scroll. |
+| **Take all** | Every row, scrolls included. `MAX_PULL` caps one press. |
+| **Recount** | Re-reads the container. The list is a snapshot, so press it after looting elsewhere. |
 
 **The gold is claimed first, by double-click,** which is how gold is claimed on
 this shard; it is never dragged. Claiming weighs nothing, so it happens while
 the pack is still empty enough to take it — a pack stopped at its weight limit
 stops every drag below it, so the order here is load-bearing rather than
-cosmetic.
+cosmetic. Gold is also too heavy for a bag, so a press that *dragged* it moved
+nothing and left the piles in the chest.
+
+Names are matched **whole**, which is the difference between a thing and a thing
+made of it: `GEM_NAMES` takes `fire ruby` and leaves `ruby ring`;
+`REAGENT_NAMES` takes `mandrake root` and leaves `mandrake root box`. A spell
+scroll is told by its **graphic** (`SCROLL_ID_RANGES`), not its name, because on
+this shard it is called after its spell and nothing else — `Gate Travel`,
+`Telekinesis` — so there is no "scroll" in the name to find.
+
+Every press says **what it left**, with the graphic beside each name, so a wrong
+call can be read off the journal and pasted into the config. Each stops short of
+your weight limit and recounts afterwards.
+
+### Binning
+
+Press "Set trash" and target a container — remembered per character beside the
+loot bag — and **Trash gear** sends the leftover armour, clothing, weapons and
+shields into it. Gear is told by its tooltip (`GEAR_MARKERS`: a durability line,
+a strength requirement, the weapon and shield markers, measured on real items
+rather than guessed).
+
+**A keeper is never binned.** Anything carrying a grade in the Keep column is
+skipped and named, whatever else it is — which is what that column is for.
+
+**Final trash run** is the last press: everything still in the container goes,
+whatever it is, because by the time you press it what is left is what you have
+decided not to keep. `TRASH_ALL_MAX` caps one press at 300 and
+`TRASH_ALL_SKIP_GOLD` leaves the gold alone, since gold is claimed rather than
+dragged here. Because it is the one press that cannot be undone, it **arms**
+when it would destroy something graded: the first press names what is about to
+go and the second does it.
 
 ## `Imbuer.py`
 
