@@ -62,6 +62,11 @@ REAL_SERIAL = re.compile(r"0x[0-9A-Fa-f]{8}")
 # them obviously fake and keep them listed here.
 EXAMPLE_SERIALS = set([
     0x00000000,
+    # NOT A SERIAL AT ALL: the mask a script ANDs with to print one as eight
+    # hex digits (`int(value) & 0xFFFFFFFF` in Imbuer.py's hex8). Every bit
+    # set identifies nothing, and spelling the mask some other way to get
+    # past this check would be the wrong fix.
+    0xFFFFFFFF,
     # The made-up serials. 0x4000ABCD was the first; the run that follows it
     # was added on 2026-11-08 when Sandmaker's and ReagentBuyer's real ones
     # came out of the shared copies and their tests needed six distinct

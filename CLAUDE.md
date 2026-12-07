@@ -25,6 +25,11 @@ dump; `2026-09-18.3` fixes it but has not run in game — see
 
 ## Resource order runner — current state
 
+`combine_ro_books.py` is a separate script that empties several order books
+into the deposit book. It carries half its code verbatim from the filler and a
+test fails if the two drift, so read [`docs/combine-ro-books-handoff.md`](docs/combine-ro-books-handoff.md)
+before touching either of them.
+
 Read [`docs/resource-order-handoff.md`](docs/resource-order-handoff.md) before
 touching `resource_order_runner.py`. It carries the version history, what is in
 `.snapshots/`, the open Copper Ingots issue and its one-line fix, and the config
@@ -112,6 +117,26 @@ public, so that list is the retrofit worklist, not a gate.
 resolves its keys by name. Everything else still carries real serials in its
 repo copy, and they are already published.
 
+## Every script with serials needs a setup section
+
+Standing requirement, 2026-11-02. Any script that hardcodes serials, item IDs,
+hues or runebook names carries, at the top of the file:
+
+- a banded, numbered **CONFIG** section holding every value another player
+  would have to change, with each one explained;
+- a **SETUP** walkthrough — how to find each value, how to build the runebook
+  folder, what the fast path is;
+- a **USE** section — how to run it, what the journal should say, and a
+  troubleshooting list keyed on the actual messages it prints.
+
+Where it is practical, also a `SETUP_MODE` that targets the items in turn and
+prints a paste-ready config block, so nobody has to read hex out of the
+inspector. `petcommandcenter2.py` set that pattern and `combine_ro_books.py`
+follows it.
+
+The instructions belong **in the script**, not only in `docs/` — the file is
+what gets shared.
+
 ## Where the scripts actually run
 
 **Live folder: `E:\uoclients\RazorEnhanced\Scripts\`** — that is what Razor
@@ -135,7 +160,8 @@ two must be kept in step.
 
 | Script | Live location |
 |---|---|
-| `resource_order_runner.py`, `diag_resource_orders.py` | `E:\uoclients\RazorEnhanced\Scripts\` |
+| `Resource_Runner_Gumped.py` (the copy that is run), `resource_order_runner.py` (the frozen fallback), `diag_resource_orders.py` | `E:\uoclients\RazorEnhanced\Scripts\` |
+| `combine_ro_books.py` (empties several resource order books into one — **untested in game**, see `docs/combine-ro-books-handoff.md`) | `E:\uoclients\RazorEnhanced\Scripts\` |
 | `harvest_runner.py` | `E:\uoclients\UOAlive_Package\razor\Scripts\` |
 | `TameAndFill.py` | `E:\uoclients\RazorEnhanced\Scripts\` |
 | `FillTameDeeds.py` (TameAndFill minus harvest, plus `[ar` round and kill list — **untested in game**, see `docs/fill-tame-deeds-handoff.md`) | `E:\uoclients\RazorEnhanced\Scripts\` |
@@ -160,13 +186,183 @@ Values below are read off disk with `ast.literal_eval`, not from the text —
 confirmed 2026-08-21. **Re-read them rather than trusting this table**; it has
 been wrong before.
 
-| Copy | Actually run? | Jobs enabled | `WOOD_STORAGE_SERIAL` | `STONE_STORAGE_SERIAL` | `BOD_ENABLED` |
-|---|---|---|---|---|---|
-| `…\razor\Scripts\` (`SCRIPT_TAG = "main"`) | **no — idle** | mining only | `(live)` | `0` | `True` |
-| `…\Scripts\Hanzo\` | yes | mining only | `(live)` | `(live)` | `False` |
-| `…\Scripts\MrGatherer\` | yes | mining only | `(live)` | `(live)` | `False` |
-| `…\Scripts\Mystic Gatherer\` | yes | **lumberjacking only** | `(live)` | `0` | `False` |
-| repo `Scripts/harvest_runner.py` | n/a | both (generic template) | `0` | `0` | `True` |
+| Copy | Actually run? | Code as of 2026-11-07 |
+|---|---|---|
+| `…\razor\Scripts\` (`SCRIPT_TAG = "main"`) | **no — idle** | `2026-09-14.1`, **27 functions behind** — no find mode at all, no bad-spot file |
+| `…\Scripts\Hanzo\` | yes | `2026-11-07.1` |
+| `…\Scripts\MrGatherer\` | yes | `2026-11-07.1` |
+| `…\Scripts\Mystic Gatherer\` | yes | `2026-11-07.1` |
+| repo `Scripts/harvest_runner.py` | n/a | `2026-11-07.1` |
+
+**Deploy with `tools/deploy_harvest.py`, not by copying and not by patching
+each copy by hand.** It takes the repo file as the code, carries across
+verbatim every UPPERCASE top-level setting whose VALUE differs in the live
+copy (comments and all), and then proves three things by re-parsing the
+result: the code matches the repo exactly, no setting was lost, and nothing
+changed value but `SCRIPT_VERSION`. `--check` reports and writes nothing. A
+setting that is new in this version takes the repo default and is listed by
+name, so it can be reviewed rather than arriving silently.
+
+**The "all five carry the same code" claim below was true on 2026-08-21 and
+is not true now** — re-read the copies rather than trusting any table here,
+including this one. Compare them by definition, not by diff: config lines
+differ on purpose and drown a diff.
+
+```bash
+python - <<'EOF'
+import ast, io
+def defs(p):
+    src = io.open(p, encoding='utf-8', errors='replace').read()
+    lines = src.splitlines()
+    return {n.name: "\n".join(lines[n.lineno-1:n.end_lineno])
+            for n in ast.parse(src).body
+            if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+EOF
+```
+
+| Copy | Actually run? | Jobs enabled | `WOOD_STORAGE_SERIAL` | `STONE_STORAGE_SERIAL` | `WOOD_CHEST_SERIAL` | `CHEST_TOPUP_ENABLED` | `BOD_ENABLED` |
+|---|---|---|---|---|---|---|---|
+| `…\razor\Scripts\` (`SCRIPT_TAG = "main"`) | **no — idle** | mining only | `(live)` | `0` | `0` | *(absent)* | `True` |
+| `…\Scripts\Hanzo\` | yes | mining only | `(live)` | `(live)` | `0` | `True` | `False` |
+| `…\Scripts\MrGatherer\` | yes | mining only | `(live)` | `(live)` | `0` | `True` | `False` |
+| `…\Scripts\Mystic Gatherer\` | yes | **lumberjacking only** | `(live)` | `0` | `0x400CEF90` | `True` | `False` |
+| repo `Scripts/harvest_runner.py` | n/a | both (generic template) | `0` | `0` | `0` | `False` | `True` |
+
+**`WOOD_CHEST_SERIAL` is the whole of the wood switch.** It is `0x400CEF90`
+— the ingot chest, where the boards already are — on the lumberjack and `0`
+everywhere else. The ingot and granite plans are gated by their KEY serial
+instead, which works for them because a character without a stone key has
+`STONE_STORAGE_SERIAL = 0`; it could not work for wood, because all three
+carry a wood key.
+
+**The chest top-up is on for all three** — Hanzo and MrGatherer since
+`2026-11-06.1` for ingots and granite, Mystic Gatherer since `2026-11-09.1`
+for wood. **The wood plan is gated on `WOOD_CHEST_SERIAL`, not on the key**,
+because every character carries a Wood Storage key and only the lumberjack
+collects wood ("that is only for Mystic Gatherer, no others collect wood").
+It ships `0`. Its button map is the owner's own recording of 2026-11-09: ten
+rows a side, so the woods are 1‑9 and the right column starts at **11**,
+not 10 — the third window to confirm column-major numbering. A live dump of
+that window the same day confirmed the map a second time and independently:
+the gump lists its strings in LAYOUT order, so the Nth label is the Nth
+button, and all fourteen agreed with the recording.
+
+**The key going empty is intended, not a shortfall to design around.** That
+dump showed ten of the fourteen rows holding less than `CHEST_TOPUP_TARGET`
+— Magewood 1,560, Darkwood 5,040, Parasitic Plant 9,220 — so the first
+trip home empties the key for each of them and the log says so once per
+row. Asked and answered: *"it's fine if they are emptied out, i dont expect
+them to always have them full."* **Do not add a per-row reserve**; the
+chest is where the order runner spends from, and `KEEP_INGOTS` exists for
+a different reason (leaving iron to hand for a tinker repair).
+`WOOD_TOPUP_ROWS` and `CHEST_TOPUP_PLANS` are in `ALWAYS_FROM_REPO`;
+`WOOD_CHEST_SERIAL` is not. **`CHEST_TOPUP_PLANS` had to be added the day a
+third plan appeared**: the deploy tool compares values as a parsed tree,
+three dicts differ from two, so every live copy kept its own two-plan table
+and the wood plan would have reached nobody — while the deploy reported
+"code identical to the repo" and "settings changed : none but
+SCRIPT_VERSION", both true. The shape check cannot catch that one either:
+the rows' keys are identical, there is simply one row fewer.
+
+Hanzo and MrGatherer both run
+`GRANITE_CHEST_SERIAL = 0x400463FB`: the house has **one set of chests and
+three sets of keys**, which is why `DROP_CHEST_SERIAL` is `0x400CEF90` on
+all three copies while each ingot key and Stone Storage serial differs.
+MrGatherer's granite chest is inferred from that and not from a recording,
+so if his granite turns up in the wrong place it is one config line. The ingot key's button map was
+settled by applying the Stone Storage's confirmed column-major numbering to
+its 10+9 rows and checking the result against the recorded macro: it pressed
+1–16 and 19, and the two it skipped are exactly the two the order book does
+not ask for. **Never press the Add/amount control.**
+
+**The Withdrawal Amount stopped being fixed on 2026-11-09** — "i have
+unlocked the amounts to where they can be changed on each of the 3 resource
+gatherers", with 60000 the max. Each plan therefore carries a RANGE
+(`amount_max`, and `amount_min` on the stone plan alone) and computes its
+press count from whatever it reads. The one reserved value is **`1` on the
+Stone Storage**, which `Sandmaker.py` sets *while it runs*: not a dial, but
+another script mid-operation. **Reading the amount is safe; writing it is
+not established** — unlocking is a permission, whereas whether a window
+*draws* a `textentry` is a property of the gump, and sending one to a window
+that draws none is the disconnect that dropped Sandmaker. The Stone Storage
+provably draws none; the Wood Storage probably does, since the owner's
+recording carries `SendAdvancedAction(..., [0], ["1"])`. Run
+`Scripts/diag_storage_gump.py` and read its TEXT ENTRIES line before sending
+any press that carries text.
+**Granite is told apart by HUE, never by name**: every stack is called
+"<amount> high quality granite" whatever the metal, which is on tooltip line
+3 only. The nine hues are identical to `ORE_HUES`, and a test pins them to
+`resource_order_runner.py`'s `GRANITE_HUES` — the two scripts cannot import
+each other, so nothing else keeps them in step, and a mismatch is silent on
+both sides.
+
+**`tools/deploy_harvest.py` decides which side owns each setting, and it
+got that wrong once.** Every UPPERCASE top-level name is config and the live
+copy's value wins — which meant `STONE_TOPUP_ROWS` kept each copy's stale
+`by: "name"` granite rows and **`2026-11-05.9`'s fix reached none of the
+three characters**, while the report said "code identical to the repo : yes,
+settings changed : none but SCRIPT_VERSION". Both were true: the fix was
+entirely inside a name the tool would not touch, and the tool's verification
+checks that live settings *survive*, which was the bug. The rule is what the
+name answers — "what IS agapite granite" belongs to the repo
+(`ALWAYS_FROM_REPO`), "which serial is his key" belongs to the character — and
+a carried-over table whose rows carry different KEYS from the repo's now
+refuses the deploy (`--accept-shape-change` overrides). `tests/test_deploy_harvest.py`
+covers it; there was no test before.
+
+**Two chat commands belong to one person, and one of them fails closed.**
+`FIND_CREW_CALLERS = ["Fred Kruger"]` is what makes `Boys find me gold` set
+the find on every gatherer at once, and **empty means NOBODY** — the
+opposite of `GREYSKULL_ALLOWED_CALLERS`, because this one redirects the
+whole crew for 45 minutes on a name read off a chat line. The bare `find
+gold` stays self-only: `find` is an ordinary word. **The Greyskull call-out
+is declined while a find is running** (`GREYSKULL_DURING_FIND = False`), and
+declined rather than queued; MrGatherer alone answers it out loud via
+`GREYSKULL_BUSY_SAY`, which is sent **exactly as typed** so the shard's `[c `
+channel prefix lives in the string. A test feeds that line back through
+`scan_journal` to prove the character cannot trigger itself with its own
+reply.
+
+**Find mode and the perk, as deployed 2026-11-05.7.** `FIND_ORE_ENABLED` is on
+for Hanzo and MrGatherer and **off for Mystic Gatherer**, who is a lumberjack
+and has no ore to hunt - the user's own call, and the reason find mode has no
+wood equivalent yet. `FIND_SKIP_MYTHRIL` is on everywhere but only bites on
+MrGatherer, the only copy with `MYTHRIL_WAYPOINTS` (143-168). `IBW_ENABLED` is
+**False on all three live copies**: the perk machinery has never run in the
+field, so it stays off until it has been watched once on Hanzo.
+
+**The three find faults fixed in `2026-11-07.1`, all read off one trace file**
+— and the lesson is that `find_trace.txt` answers these in one pass, so read
+it before theorising. All three were reported together as "it moved away from
+a found ore, slipped back to normal mining, and went to do an RO":
+
+1. **`WAYPOINT_HARD_CAP_MS` (3 min) kicked the character off a rune that was
+   actively producing the hunted metal** — six times in 27 minutes, one second
+   after a `You dig some dull copper ore` line, on runes that went on to give
+   42 and 76. It contradicted `FIND_MINE_OUT_MS` (10 min) outright and won
+   every time. Now `waypoint_overdue()` runs the clock from the last yield of
+   the hunted metal (`FIND_HOLD_WAYPOINT`, `FIND_YIELD_GRACE_MS`), **extend
+   only** — `max()`, because a yield just after arrival must not make the
+   watchdog *quicker* — under a `FIND_WAYPOINT_CEILING_MS` measured from
+   arrival that nothing extends.
+2. **A mine-out never gave up.** One confirming hit bought the spot 400 swings
+   or ten minutes whatever the vein then did; at 1125,186 that was 35 swings
+   of iron, ten gems and no dull copper, ended only by a spoken `skip`. Now
+   `FIND_MINE_OUT_DRY_SWINGS` (12) counts consecutive swings that gave none of
+   it. Twelve is **measured**: the longest gap on a vein that still had the
+   metal was 8; the two that had stopped ran 35 and 72.
+3. **The vendor round interrupted the hunt** one minute in.
+   `FIND_SUSPEND_DEPOSITS` only ever held the order *books* back on a trip
+   home; `run_job` returning `"vendors"` was never gated. Now
+   `FIND_SUSPEND_VENDORS` holds the round, and nothing resets the timer while
+   it is held, so the round goes the moment the mode ends.
+
+**And `Misc.CurrentScriptDirectory()` answers the Razor Scripts ROOT, not the
+folder the running copy sits in.** So every gatherer resolved one
+`find_trace.txt` and `trace_start()` truncated it — the 2026-11-07 file has
+two characters interleaved in it. `FIND_TRACE_PER_CHARACTER` now puts the name
+in the filename. `BAD_SPOT_FILE` shares one file for the same reason and is
+left that way deliberately: an unreachable tile is a fact about the world.
 
 **Only three of the five are ever run** (confirmed by the user, 2026-08-21):
 Hanzo and MrGatherer mine, Mystic Gatherer lumberjacks. The `main` copy is the
@@ -176,6 +372,90 @@ handoff listed that zeroed key as an open issue; it is not one.
 
 So expect **three** `harvest_runner v<version> [<tag>]` banners per session, not
 five, and do not go hunting for a missing fourth.
+
+### Reaching a mining spot: three separate questions, 2026-11-23
+
+"A lot of areas the miner cannot go to, and it seems to skip good mining
+locations" was **not** the pathfinder being poor. It was three things, and all
+three are in `2026-11-23.1-reach`:
+
+1. **`land_is_walkable()` never looked at the statics.** `mineable_tile()` has
+   always said it in as many words — "mountains are land tiles on the overworld
+   and statics inside dungeons" — but the walkability check asked the land tile
+   alone, and the floor *underneath* a dungeon wall is ordinary walkable
+   ground. So a spot buried in rock reported **walkable**, we spent a
+   `GetPath` on it, and that either failed or came back round the outside of
+   the mountain and lost the whole area to the detour cap. It now walks the
+   statics and refuses any impassable one within `STATIC_WALL_Z = 16` of the
+   land z. **The z window is what tells a wall from a ceiling** — a static 20 z
+   above your head is a roof. `Omni_Panning.py`'s `standable()` draws the line
+   in the same place, which is where this came from.
+
+2. **The detour cap had no floor.** `AREA_MAX_DETOUR = 3.0` is a ratio, and a
+   ratio is meaningless at short range: a spot 2 tiles off was allowed 6 steps,
+   and walking round any real obstruction costs more than that. So spots that
+   were never a problem were refused as "round the mountain".
+   `AREA_MIN_DETOUR_STEPS = 12` is now a floor under it — that is what 3.0
+   already allowed at 4 tiles, so it loosens only the short range and leaves
+   the 8-tiles-through-rock / 80-tiles-round-the-outside case refused exactly
+   as before.
+
+3. **One number was answering two questions.** `reachable_spot()` took
+   `accept` and used it as the radius to hunt for a usable tile, while
+   `walk_to()` used the same `LUMBER_AREA_ARRIVE_ACCEPT = 1` as the arrive
+   tolerance. Those are not the same question. As a radius, 1 is a 3×3 box,
+   which underground is frequently solid rock in every direction — the spot
+   then went down as unreachable with open floor two tiles away. The radius is
+   now `AREA_SPOT_SEARCH = 2`, its own setting, and the parameter is called
+   `search`. **2 is the harvest range and that is the real bound**: standing
+   further off than that reaches none of the ore the spot was chosen for.
+
+Fixes 1 and 3 pay for each other — the wider search costs up to 25 candidates
+instead of 9, but fix 1 refuses the rock ones *before* any `GetPath` call, and
+candidates are still tried nearest-first, so only a genuinely walled-in spot
+pays for the wider look.
+
+Pinned by nine mutations in `tests/test_harvest_runner.py`, including the two
+that look like tidying: dropping the z window (a ceiling becomes a wall) and
+returning `False` when the statics API cannot answer — **which would refuse
+every tile on the map** on a Razor build without `GetLandZ` or `GetTileFlag`.
+"Unknown counts as walkable" is load-bearing, not politeness.
+
+One existing assertion changed with these, and deliberately:
+`test_unreachable_spot_is_never_walked_at` used to require that a tile inside a
+wall was walked at **nothing**. `walk_to` now finds open floor two tiles out
+and goes there, so the assertion is "not one step went into the rock" — which
+is the bug that test actually guards.
+
+### The Hanzo test copy, and the one place it ignores this file
+
+`Hanzo\harvest_runner_reachtest.py` is these three fixes on Hanzo's
+`2026-11-07.1` base, deployed **beside** `harvest_runner.py` and not in place
+of it, so the fallback is the file that is already working. Its banner says
+`[Hanzo-reach]` so there is no guessing which copy is running.
+
+It also **does not share `BAD_SPOT_FILE`**, which contradicts the paragraph
+above — and that is on purpose, not a disagreement. That note is right while
+every copy judges reachability the same way. These three fixes *change the
+definition of unreachable*, so for as long as two definitions are in play the
+learned lists cannot be pooled in either direction: a tile the new logic writes
+off was judged by rules the live script does not have, and a tile the live
+script already wrote off may now be perfectly reachable. So the test copy gets
+`bad_spots_reach.txt`, **seeded from `bad_spots.txt` at deploy time** so it
+starts out knowing the same 3,050 spots. `FIND_TRACE_FILE` is split for the
+opposite reason — so a run of each can be read side by side instead of one
+truncating the other. The perk file is left shared on purpose: it is keyed on
+the character name and records when Infinite Backpack Weight expires, which is
+a fact about Hattori Hanzo and not about which script is running.
+
+When the test graduates, drop those two overrides and the shared files resume.
+
+**Watch out for mixed line endings in the live copies.** Hanzo's holds 8,900
+LF lines and 38 CRLF ones. "Does the file contain `\r\n`" therefore picks
+CRLF and then matches nothing, which is the `ANCHOR MISS (0)` on text that is
+plainly there — one level deeper than the usual CRLF trap. Match anchors
+ending-agnostically (`\r?\n` between the lines) and write new lines with the
+*dominant* ending; everything outside the edit then keeps its bytes.
 
 **Mystic Gatherer is the only lumberjack.** That means the lumber sweep is
 exercised on exactly one character and the mining sweep on **two** — worth
@@ -217,7 +497,8 @@ only.
 | File | What it is |
 |---|---|
 | `omnirunecraft.py` | Upstream's own, untouched. The reference copy — diff against it to see what the forks changed. |
-| `OmniRuneCraftFork.py` | The apply half plus local changes (Master Key perk deed, all pages of the `[AR` book, updater off). Not published. |
+| `OmniRuneCraftFork.py` | The apply half plus local changes (Master Key perk deed, all pages of the `[AR` book, updater off, and a **Spellbook** slot cell — 2026-12-04; upstream and the 2026-09-11 fork both refused spellbooks outright). Not published. |
+| `Omni_Panning.py` | The gold panner. Live-only, no repo copy. Per-character settings in `Omni_Panning/<Char>_<serial>/Setup.txt` — read it before blaming the code for a disabled feature. |
 | `RuneCraftAndStore.py` | Make-and-store only, sized off a typed count of assumed items (`stock_item_count()`, 50 by default). **Published**, with the GPL notice in its header. |
 
 All three share roughly 11,000 lines of Omniwrath's work
@@ -327,6 +608,54 @@ it is shown to be in a part neither fork touched.
   names the species it was nearly mistaken for is the difference between a fix
   and a mystery. Add the shard's own species to the EXTRA list, never to a table
   that says it was extracted from source.
+- **What you CARRY and what you COUNT are different questions, and a
+  withdrawal can arrive as a graphic you do not count.** The Wood Storage is
+  deposited into with boards AND logs, and nobody has seen which of the two a
+  press hands back. A row that searched only for the graphic it counts would
+  have found nothing at the character's feet, said "the key has none left",
+  and walked away from 60000 logs lying on the floor to decay. So the carry
+  search takes a LIST (`carry_ids`, defaulting to the row's own graphic) and
+  the census stays narrow. Write that list out on every row rather than
+  hoisting it into a constant: a table that names anything is no longer
+  readable by `ast.literal_eval`, and that is how half this repo inspects
+  these tables — the deploy tool's shape check, the cross-script agreement
+  test, every config dump. Found by trying to PRINT the table, not by
+  reading it; the raise was in a diagnostic, so nothing would have failed
+  loudly. The wrong thing then arrives somewhere
+  recoverable and trips the existing "moved something, still counts zero"
+  guard, which switches the row off after one press and logs what the stack
+  really was. Widen the rescue, never the ledger: a census that accepted
+  logs as boards would report stock the order runner can never spend.
+- **A run-scoped "already proved" cache is test-invisible state, and the
+  harness has to clear it beside every other register.** `_topup_proved`
+  makes a row skip its own verification for the rest of the run, which in a
+  test process means for the rest of the SUITE. `_topup_setup` cleared
+  `_topup_off` next to it and not this one, so the first wood test proved a
+  row and the next test — the one written to exercise that very guard —
+  silently skipped it and still passed. Found only because the new test
+  failed for the wrong reason. Any register that makes a check skippable
+  belongs in the teardown, and the row id it keys on (`"label|name"`) means
+  the fixture has to let the caller name its own key, or two different keys
+  share one row's identity.
+- **A mutation that CRASHES the suite has not been caught.** Deleting a `%s`
+  from a format string while leaving its argument raises TypeError, every
+  test downstream blows up, the exit code goes nonzero — and the check
+  meant to catch the change never ran. It also exposed a weak assertion:
+  "said what to set it to" was satisfied by `"60000"` appearing anywhere, and
+  the message being replaced contained it too, in "reads 1, not 60000". Mutate
+  to the thing a reader would actually revert to — the real previous text —
+  and require a named FAIL, never an exit code.
+- **A "manual" fork's reach may only ever grow ON PURPOSE, and the test
+  that says so is the one that must be widened by hand.** Adding the deed
+  claim to ManualTameAndFill broke two guardrails at once: `Misc.Beep` was
+  not on the API allowlist, and the fork promised EXACTLY ONE double-click.
+  Both were right to fail. The beep was allowed because a sound cannot move
+  the character or touch anything in the world; the click count went to two
+  because both are deeds in the player's own pack. But a count is the weak
+  half of that check — a third could arrive anywhere — so it is now
+  backed by naming the only two functions permitted to contain a `UseItem`
+  at all. Widen the specific permission, then pin the shape that made the
+  count meaningful in the first place.
 - **A display dial is only safe if nothing printed is load-bearing — and
   that is proved by running both ends, not by reading the code.** Quieting a
   script means moving most of its lines behind a level, which is safe here
@@ -355,6 +684,21 @@ it is shown to be in a part neither fork touched.
   still read it on every press — a number typed and then clicked away
   would otherwise be thrown out — and refuse a bad value *loudly*, since
   that is the one case the player has to act on.
+- **A gump's panel height must be worked out from the same helper that
+  places the last thing in it.** `InventoryDisplay.py` sent
+  `92 + rows + 56 (+26 when looting is on)` — a sum written when the
+  footer had one line fewer than it grew to have. The buttons were drawn 34
+  pixels below the panel they were meant to sit in, so on screen the bottom
+  row floated outside the window. Both numbers were right when they were
+  written and neither mentions the other, which is why nothing caught it.
+  `window_height()` now asks `footer_top()` and counts
+  `pack_buttons()`'s lines — the two things `draw()` uses to decide
+  where those lines go — so a footer line added later cannot be left
+  out of the height. And the test that walks every drawn element for the
+  right-hand edge **walks the bottom edge too**: a horizontal-only bounds
+  test passes a window whose contents hang off the bottom. A row of buttons
+  that outgrows the width **wraps**, with the height following the wrap, so
+  one more button costs a line of window rather than hanging off the edge.
 - **To act on something the PLAYER did, require the server's word for it, and
   spend it.** Client state alone is not evidence: `Player.Pets` says an animal
   is yours, not that you have just tamed it, so a script that fills taming deeds
@@ -380,6 +724,36 @@ it is shown to be in a part neither fork touched.
   `Target.PromptTarget` once at startup is more portable than a graphic ID.
 - **Use `Misc.IgnoreObject`** to blacklist mobiles/items already ruled out, and
   document that `Misc.ClearIgnore()` resets it.
+- **A predicate that stands in for a set goes wrong the moment the set
+  grows, and no call site changes.** `InventoryDisplay.py` asked
+  `is_keeper(row)` as `bool(row["grade"])`, which was exactly right while
+  every grade it knew meant "worth keeping". Naming the bottom four rungs of
+  the magic-item ladder so the **Keep** column could show them would have
+  made that same line answer "yes" for a Minor Magic Item — and *Trash gear*
+  asks it before binning, so the button would have quietly refused to bin the
+  trash it exists for. Nothing at the call sites would have looked different.
+  The fix is to answer the question that was actually being asked: the grades
+  carry a **band** (`prize`/`keep`/`note`) and the predicate reads the band,
+  so a grade added later has to say which band it is in and cannot default
+  into "keep" by merely existing. **When a cheap test is standing in for
+  "is it in this set", adding to the set is the moment to replace the test —
+  look for every predicate shaped like `bool(x)` or `if x:` before widening
+  what `x` can be.**
+
+- **Before comparing a number the client gives you with a number you
+  counted, say out loud what each one counts.** `InventoryDisplay.py`
+  cross-checks a corpse against `Item.CorpseNumberItems` so that contents
+  still arriving cannot be reported as a confident, wrong total. The first
+  version compared it with `stats["items"]` — which is the **sum of
+  the amounts**, not the number of objects, so one pile of 900 gold reads
+  900 there and 1 in the client's field. The warning would have fired on
+  nearly every corpse in the game, and a warning that always fires is worse
+  than no warning at all. `stats["stacks"]` is the object count and the one
+  to compare. **The test could not tell the difference**: it used a single
+  dagger, where both numbers are 1, so either reading passed — a
+  cross-check between two counts needs a case where the two **disagree for
+  a legitimate reason** (a stack, a nested bag), or it only ever proves that
+  1 equals 1.
 
 ## Verified API gotchas
 
@@ -486,6 +860,55 @@ it is shown to be in a part neither fork touched.
   `{ page N }` markers in the raw layout mean the pages are already in hand. Any
   parser that reads "the gump" sees one page, so lookups silently miss anything
   further in. See `docs/account-runebook-gump.md`.
+- **Read a gump label's value from ONE string, never by searching forward.**
+  The storage-key window draws `Withdrawal Amount: ` / `<value>` / `Add` /
+  `Maximum Storage: ` / `999999`. A read that walked forward from the label
+  over three strings taking the first all-digit one worked perfectly until the
+  value string was absent, and then returned **999999** — the Maximum Storage
+  — which is over every key's ceiling, so every top-up row was refused and
+  the journal filled with red while the chest stayed empty. Live Wood Storage,
+  2026-11-12. Take the number from the label's own string
+  (`Withdrawal Amount: 60000`) or the very next one and nowhere else, so a
+  string that is not a number ENDS the read instead of being stepped over.
+  Widening the window is not a fix: with the `Maximum Storage: ` label itself
+  empty (and dropped from the table, see below) its value sits one string
+  closer, so any read that steps over what it does not understand finds it
+  again.
+- **CONFIRMED 2026-11-13: the Wood Storage's Withdrawal Amount IS a
+  `textentry`, so it is sent, not read.** The dump:
+  `{ textentry 152 357 66 16 1153 0 42 }` — one entry, id 0 — and **46 text
+  elements against 46 strings**, which is how you prove `GetLineList` returns
+  one entry per `text` element and nothing for a `textentry`. The layout's
+  text ids run `0…41` then jump to `43`, so the server's `43` (`'Add'`) sits
+  at table index 42, one past the label: that one-place shift is the whole
+  of the "it reads 999999" fault. Sending the amount with the press is safe
+  *on a window that drew a box for it* — `DisplayGumpResponse` kills a client
+  for **more** text entries than were drawn — so read the entry id from the
+  layout of the window actually open, every time.
+- **On a storage key, the second button of each row extracts COMMODITY
+  DEEDS.** Rows draw two buttons (`1…20` and `21…40`; Kindling draws only
+  its first), and `42`/`43` are Add and Fill from backpack. None of
+  `21…43` is a withdrawal, and a commodity deed is not boards — the chest
+  census counts graphics and would read one as nothing having arrived. See
+  `TOPUP_NEVER_PRESS`.
+- **A BANK CHECK CANNOT GO INTO A KEY, and cashing one auto-deposits the
+  gold to the bank account.** Double-click it in the backpack and the money
+  is banked with no travel, no container and nothing that can be refused for
+  being full — so cashing is how a script gets rid of checks, not a storage
+  key and not a trip to a bank box. Found the hard way on 2026-12-05: a
+  Master Key was given Harry's checks on the reasoning that the Master Key
+  option promises "never the bank", and it would have stored nothing while
+  the log claimed otherwise. The gold never touches the pack, so cashing adds
+  no weight either. See `Omni_Panning.py`'s `bank_checks()`.
+- **An UNLOCKED amount on a storage key may be a `textentry`, and then the
+  number is not readable at all.** `GetLineList` returns one entry per
+  `text`/`croppedtext` element and never a `textentry`'s contents. The three
+  gatherers' amounts were unlocked on 2026-11-09 ("i have unlocked the amounts
+  to where they can be changed"); if that turned the plain `text` into a field
+  you can type into, nothing a script reads will contain it. Refuse and say
+  so — `Scripts/diag_storage_gump.py` reports the TEXT ENTRIES line that
+  settles which it is, and that same line is still the prerequisite for ever
+  SENDING text to that window.
 - **Never index `Gumps.GetLineList` by the text id in the raw layout.** Razor
   Enhanced drops empty strings out of a gump's string table *without leaving a
   gap*, so one blank cell shifts every later index down by one. Confirmed in
@@ -557,6 +980,17 @@ it is shown to be in a part neither fork touched.
 
 - `Player.Run(direction, checkPosition)` is the current signature; older builds
   only have `Player.Run(direction)`. Wrap in `try/except TypeError`.
+- **`Player.Run` answers `True` for a step the server then refuses**, so its
+  return value does not tell you whether the character moved — only whether
+  the client accepted the request. The one honest test is whether
+  `Player.Position` changed, and it has to be read on a LATER tick, because
+  the position comes back from the server. Trusting the return value is how
+  `COVFarm.py` pushed into the same wall every 150ms for a whole fight when
+  the Slasher pinned it; `1.9.0` treats a step that did not move the
+  character as a wall and leaves that heading out of the next ~1.5s of
+  choices. The same trap applies anywhere a single step is taken and assumed
+  to have happened — `walk_to_point` in both scripts already compares
+  positions across iterations for this reason.
 - `PathFinding.Go` fails against a tile occupied by a mobile — path to an
   adjacent tile instead.
 - **Skill-on-creature loops must stay adjacent, not merely in range.** The
@@ -625,6 +1059,78 @@ it is shown to be in a part neither fork touched.
   every controlled creature `(tame)`, `(bonded)` or `(summoned)` in its
   tooltip; test for those. Use colour only to rule out 2 (ally) and 7
   (invulnerable: vendors, mannequins).
+- **A hue is not an identity. Dyeing a pet dyes its statue, its shrunken
+  form, and anything else that carries its colour.** petcommandcenter2 had
+  SETUP_MODE write each statue's hue into the config and passed it to
+  `Items.FindAllByID(id, hue, ...)` as a search term. It worked for weeks,
+  then the player re-dyed their animals and all five statues were reported
+  "not in your pack" while sitting right there in it - with nothing to connect
+  the failure to the dyeing, days later. **Search on the ItemID; treat a hue
+  as a hint that can narrow a choice but never hide the only candidate**, and
+  say so out loud when it no longer matches, naming the hue that is there.
+  Where two items genuinely share an ItemID, split them on the pet's NAME from
+  the tooltip - a dye tub cannot change that - and never on colour alone.
+- **A test that supplies the value it is checking is a test of itself.**
+  `tests/test_omni_panning.py` lifts functions out of the live script and
+  execs them against a stub environment — and that environment handed them
+  its own typed-out copy of `MASTER_FILL_LABELS`. Reverting the script's real
+  tuple to the single wording, *the exact bug the suite exists for*, changed
+  nothing any of its 39 checks could see, and the mutation survived all of
+  them. **When a stub env feeds lifted code its constants, lift those too**,
+  and fail loudly when one is missing — a table that did not build must show
+  up as an absent name, never as a quietly empty one.
+- **A fall-through whose safety comes from "X is never a target" inverts the
+  moment X becomes one.** `classify_item()` answered `(SPELLBOOK,)` for an
+  unreadable item on the weapon layer, and `item_categories()` did the same
+  when a tooltip never arrived. Both were *correct and documented as the safe
+  choice* - a spellbook was excluded from crafting, so "call it a book" meant
+  "never touch it". Adding a Spellbook cell turned both lines into "an item
+  nothing could read is a rune target", and a failed rune application
+  **destroys the target item**. The fix was a third category, `UNKNOWN`, that
+  is in no rune's target list and satisfies no slot's `requires`, so it is
+  refused by every cell including the new one. **When you make something
+  craftable, grep for the places that used to name it as the inert answer** -
+  they are where the harm now lives, not in the feature you just added.
+- **A guard that every current config makes redundant is not dead code if it
+  protects the next one - but it needs a synthetic test, or it is
+  indistinguishable from dead code.** `find_slot_items()` strips spellbooks
+  from any weapon-layer pool, and separately filters on the slot's `requires`.
+  Every slot that exists has a `requires`, so deleting the strip changed no
+  answer and the mutation SURVIVED 175 passing checks. It is still the lock
+  that protects a slot added to that layer later without one. The test is a
+  made-up `{"label": "Some Future Cell", "layer": "FirstValid"}` - the one
+  shape that asks that lock alone.
+- **A SURVIVED mutation may be a mis-aimed mutation, not a test gap.** A
+  locator regex for `if <name>.isdigit()` did not match
+  `if len(parts) == 2 and parts[0].isdigit() and ...`, found an unrelated
+  `if tok.isdigit():` 135 lines away, mutated that, and reported SURVIVED -
+  which reads as "nothing tests the 0-spell book" when the truth was
+  "nothing tests the number parser I actually broke". **Before believing a
+  survivor, check what the mutation changed.** A locator must assert its match
+  falls inside the function it names; prefer a full unique line to a pattern.
+- **A deletion's probe must assert ABSENCE.** A patch script that removes a
+  function and then checks for a probe *in* the result reports "WROTE THE
+  WRONG THING" over an edit that landed perfectly - the text it looks for is
+  the text it just deleted. Same family as the other probe traps: the probe
+  has to be a statement about the file *after* the edit.
+- **A script Razor has loaded must not rewrite itself; put player data in a
+  file beside it.** SETUP_MODE used to print a block of Python for the player
+  to paste over its own config: five hand edits to a 900-line file, and a
+  paste that lands slightly wrong leaves a script that will not load at all.
+  A sidecar text file removes every step, and it cannot take the script down
+  with it - a bad line in it is reported by line number and skipped, and an
+  unreadable file still falls back to the list inside the script. Resolve its
+  folder with `Misc.CurrentScriptDirectory()` (Razor's working directory is
+  the CLIENT ROOT, so a bare relative path writes somewhere else entirely),
+  make it hand-editable with `#` comments explaining its own format, and read
+  it back after writing before reporting success.
+- **A setup mode should check its own work.** It used to hand over text and
+  stop; a wrong entry surfaced later, in a fight, when a pet did not come out.
+  Searching the pack with the list it just built and reporting it entry by
+  entry - OK, finds 1 / MISS, finds NOTHING - moves that discovery into setup,
+  where the player is already looking at it. Scanning the pack FIRST and
+  listing what looks like a pet is worth as much again: it lets ESC mean "take
+  the lot", so the common case is one keypress rather than ten clicks.
 - Colour is `Item.Hue` but `Mobile.Color`. War mode is `Mobile.WarMode`,
   `Player.WarMode`, and `Mobiles.Filter.Warmode` (lowercase m).
 
@@ -709,6 +1215,10 @@ python tests/test_harvest_runner.py
 ```
 
 ```bash
+python tests/test_find_watchdog.py
+```
+
+```bash
 python tests/test_extract_re_api.py
 ```
 
@@ -722,6 +1232,14 @@ python tests/test_house_sign_watch.py
 
 ```bash
 python tests/test_runecraftandstore.py
+```
+
+```bash
+python tests/test_omnirunecraftfork.py
+```
+
+```bash
+python tests/test_omni_panning.py
 ```
 
 No Razor runtime needed. `tests/test_tame_animals.py` reads the script, strips
@@ -743,6 +1261,92 @@ functions are checked **absent**, not merely unreachable — a fork that keeps
 a dead `approach()` is one edit from calling it — and a reachability sweep
 from `main()` fails on any function nothing calls, so dead code cannot sit there
 waiting to be revived.
+
+**Two well-tested halves prove nothing about the seam between them.**
+`InventoryDisplay.py` shipped a *Final trash run* button that did nothing.
+`trash_everything()` had sixteen mutations against it and the button's place
+on the looting row had its own test — and **nothing said that pressing
+the button ran the function**. The id had been added to the tuple of presses
+that loot (so the loop would recount afterwards) and never given an `elif`
+branch, so it fell through the chain to the row-button handler, computed
+`17 - 100 = -83`, failed the range check and printed "that row is not on
+this page any more". Every test passed. It took a screenshot from the client
+to find it. **When a dispatch table and its handlers are separate, test the
+mapping itself and test it for every entry**, not for the one just added:
+`test_every_looting_button_has_a_branch_in_the_loop` walks `LOOT_BUTTONS`,
+resolves each id back to its `BTN_` name and fails on any the loop does not
+branch on, in either `button == X` or `button in (X, ...)` form — so the
+next button added without a branch fails in the suite instead of in game.
+A corollary: **a test that reads source text must itself be able to fail.**
+That one checks a made-up button name comes back unhandled, or a helper that
+answered "yes" to everything would hide exactly the bug it exists for.
+
+**A guard no mutation can kill is dead code — and a dead guard can hide
+a live one.** `trash_everything()` in `InventoryDisplay.py` opened with
+`if not MOVE_ENABLED`, then `if not trash_ready()`, then
+`if bin_ is None`. The prover could not kill the first or the third:
+`trash_ready()` → `slot_ready()` already refuses when moving is off,
+when nothing was ever chosen **and** when the remembered container has gone,
+saying the same sentences about each — so nothing could reach either of
+mine. `take_rows()` had grown the identical dead pair earlier and already
+carries a comment about it. The third was worse than merely useless: deleting
+`trash_ready()` was "caught" **only** because `bin_ is None` stopped the run
+afterwards, so a dead line was standing in for a live one and the mutation
+that mattered proved nothing. **Three survivors in a prover run are a reason
+to read the function, not to write more tests** — two were dead code and
+the third was a no-op mutation of mine (`while not move(...): break` calls
+move exactly once).
+
+**A test that reads what a control IS will not notice how it is DRAWN.**
+Every window test in `test_inventory_display.py` read button ids and
+captions — "Recount is on the window", "and labelled" — and not one
+read the two art numbers in the same call. So `(4011, 4012)` and
+`(4014, 4015)` shipped, which is the *checked* frame where the *pressed*
+frame goes, and two buttons sat there not depressing while 155 tests went
+green. The id is the behaviour and the art is the appearance, and a suite
+that only ever asserts the first will hold a visibly broken control up as
+working. Where a draw call carries appearance as well as identity, assert
+both — and assert the appearance against the **rule** that generates it
+(`pressed_art(n) == n + 2`), never against a second hand-written list, which
+can only ever prove that two lists agree. The same reading found the
+dimming laid over the window frame rather than inside it. **Neither was
+found by testing: both came from reading someone else's tool** —
+@MysticLlama's Gump Studio — which is worth remembering the next time
+a thing looks finished because it is green.
+
+**Before calling a survivor a test gap, check that the mutation changed any
+answer at all.** Two mutations against `value_prize()` in
+`InventoryDisplay.py` survived: one made the property-name search whole-word,
+the other swapped the two ends of the line it reads the number off. Neither
+was a test gap and neither was dead code — both were *no-op mutations*. The
+Priest Shroud's tooltip line is `Spell Damage Increase 500%`, where the name
+starts at index 0 and is spelled exactly as the script looks for it, so a
+whole-word match finds the same name and "the text in front of the name"
+is the empty string either way. The mutated script read 500 back because
+there was nothing else it could read. **A no-op mutation and a missing test
+look identical in the tally**, and the difference is found by reading the
+mutation against the fixture, not by writing more tests. Both pointed at
+something real once rewritten: the case-blind search and the
+number-after-the-name rule each had no case in 155 tests, and the `or` that
+falls back to the text *before* the name could be deleted outright without
+failing anything. The rule: **a mutation that cannot change an answer is not
+evidence either way** — rewrite it until it can, and if the only fixture
+that would make it real does not exist yet, that absence *is* the finding.
+
+**A source-reading test that slices out one branch must end the slice at the
+next branch, not at another branch's name.** `test_inventory_display.py` read
+the mode branch as everything between `if button == BTN_MODE:` and
+`if button == BTN_REFRESH:`. A corpse branch was later inserted between the
+two, so that slice silently grew to include it — and "switching the mode
+recounts" went on passing on the strength of the `count_container` call in the
+branch **below** the one being tested. The mutation that deletes the recount
+stopped being caught, the suite stayed green, and only re-running every older
+prover against the new file turned it up. A slice whose end is a name grows
+the day anything is inserted before that name; end it at the next `if`/`elif`
+at the same indentation instead (`branch_of()`), so inserting a branch cannot
+widen it. **The general form: re-run every mutation prover after a change,
+not only the new one** — a change does not have to touch a test to stop
+it testing anything.
 
 Prove the suite bites before trusting it: break each claim in turn, run the
 tests, restore the file and compare its SHA-256. **And wrap each test so one
