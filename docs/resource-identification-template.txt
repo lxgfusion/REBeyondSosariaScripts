@@ -1,0 +1,130 @@
+RESOURCE IDENTIFICATION - fill in and send back
+==============================================
+
+Inspect one stack of each IN THE CHEST and fill in the two
+lines. Leave any you cannot find blank and send the rest -
+partial is fine, send it in as many batches as you like.
+
+DONE ALREADY, nothing to do:
+  Star Sapphire 0x0F0F / Amethyst 0x0F16 / Ruby 0x0F13
+  Turquoise 0x3193 (your capture confirmed the existing entry)
+
+----------------------------------------------
+GEMS (6) - highest priority
+----------------------------------------------
+
+Amber            [167 orders]
+Item ID : 
+Color   : 
+
+Citrine            [141 orders]
+Item ID : 
+Color   : 
+
+Diamond            [138 orders]
+Item ID : 
+Color   : 
+
+Emerald            [137 orders]
+Item ID : 
+Color   : 
+
+Sapphire            [122 orders]
+Item ID : 
+Color   : 
+
+Tourmaline            [120 orders]
+Item ID : 
+Color   : 
+
+----------------------------------------------
+PEERLESS INGREDIENTS (15)
+----------------------------------------------
+
+These may share a graphic and differ only by Color,
+so the Color line matters more here than anywhere.
+
+Muculent            [165 orders]
+Item ID : 
+Color   : 
+
+Taint            [160 orders]
+Item ID : 
+Color   : 
+
+Dark Medusa Scales            [154 orders]
+Item ID : 
+Color   : 
+
+Corruption            [152 orders]
+Item ID : 
+Color   : 
+
+Light Medusa Scales            [148 orders]
+Item ID : 
+Color   : 
+
+Dread Horn Mane            [142 orders]
+Item ID : 
+Color   : 
+
+Lard of Paroxysmus            [136 orders]
+Item ID : 
+Color   : 
+
+Scourge            [135 orders]
+Item ID : 
+Color   : 
+
+Blight            [132 orders]
+Item ID : 
+Color   : 
+
+Putrefaction            [126 orders]
+Item ID : 
+Color   : 
+
+Grizzled Bones            [126 orders]
+Item ID : 
+Color   : 
+
+Captured Essence            [116 orders]
+Item ID : 
+Color   : 
+
+Eye of the Travesty            [116 orders]
+Item ID : 
+Color   : 
+
+Delicate Scales            [17 orders]
+Item ID : 
+Color   : 
+
+Parasitic Plant            [16 orders]
+Item ID : 
+Color   : 
+
+----------------------------------------------
+OTHER (5)
+----------------------------------------------
+
+Bone            [153 orders]
+Item ID : 
+Color   : 
+
+Sand            [149 orders]
+Item ID : 
+Color   : 
+
+Fertile Dirt            [144 orders]
+Item ID : 
+Color   : 
+
+Switch            [19 orders]
+Item ID : 
+Color   : 
+
+Raw Fish Steak            [13 orders]
+Item ID : 
+Color   : 
+

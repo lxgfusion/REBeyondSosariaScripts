@@ -125,7 +125,7 @@ import time
 # script even after the file on disk changes, and two debugging rounds have
 # already been spent on a bug that was fixed on disk but not in the folder Razor
 # reads. If this line does not say what you expect, hit Reload.
-SCRIPT_VERSION = "2026-11-10.1"
+SCRIPT_VERSION = "2026-11-10.2"
 # =============================================================================
 # CONFIG - DEED DISCOVERY
 # =============================================================================
@@ -295,6 +295,31 @@ POLL_MS = 250            # journal poll interval. All the idle loop does is read
                          # new journal lines, so this can afford to be tight.
 IDLE_PAUSE = 1000        # pause when there is no deed in the pack to fill
 
+# -----------------------------------------------------------------------------
+# CLAIMING A DEED THAT IS FULL
+#
+# OFF BY DEFAULT, and that is not timidity: double-clicking a deed cannot be
+# undone, and what this shard does when you double-click a COMPLETED taming
+# order has not been watched from here. Turn it on once you have seen what it
+# does, and the first run will tell you plainly which deed it clicked.
+#
+# WHAT IT COVERS. Both the deed that just filled under the last animal, and a
+# deed that was already full when the script found it - the second matters
+# because SKIP_FULL_DEEDS means a full deed is otherwise passed over for ever,
+# so one sitting in your pack from an earlier session would never be claimed.
+#
+# CLICKED ONCE EACH, tracked by serial in _claimed. If the shard does not
+# consume a deed when it is claimed, then without this every rescan would
+# click it again - and rescan runs after every single fill.
+CLAIM_FULL_DEEDS = False
+CLAIM_PAUSE_MS = 900     # after the double-click, before carrying on
+
+# THE ALERT, the same one HouseSignWatch.py raises: a *** line at HUE_ALERT
+# and a beep. Used for the one thing you have to act on - a creature type
+# whose last deed just filled, because every further tame of it is wasted
+# until you put another deed in your pack.
+ALERT_BEEP = True
+
 # HOW MUCH IT SAYS (2026-11-10), per the user: "we have alot of journal
 # information coming up ... I would like it to where it does not spam the left
 # of my screen all the time, and give me an update on what animals i have deeds
@@ -348,6 +373,8 @@ HUE_INFO = 0x03B2        # pale grey
 HUE_GOOD = 0x0044        # green
 HUE_WARN = 0x0035        # orange
 HUE_BAD = 0x0021         # red
+HUE_ALERT = 0x0026       # bright red - the same value HouseSignWatch.py
+                         # uses, so the two scripts' alerts look alike
 
 
 # =============================================================================
@@ -543,6 +570,9 @@ _exact = {}              # species name -> anchored pattern, built on demand
 _unknown_said = set()    # deed species already complained about, said once
 _said = set()            # (serial, text) already explained, so it is said once
 _reported = [""]         # the last deed report, so an unchanged one is not repeated
+_claimed = set()         # deed serials already double-clicked this run, so a
+                         # shard that does not consume a claimed deed cannot
+                         # have it clicked again on every rescan
 _status_at = [0.0]       # when the periodic report last ran, on time.time()
 # =============================================================================
 # HELPERS
@@ -611,6 +641,30 @@ def chat(text, hue=HUE_INFO):
     """
     if TALK >= 1:
         log(text, hue)
+
+
+def alert(text):
+    """A thing you have to ACT on: ding, then say it. Never quietened.
+
+    THE SAME SHAPE AS HouseSignWatch.py's alert(), by request - "use the
+    same alert type like i do in my house sign checker, it will ding and
+    then display a message" - down to the *** wrapping, HUE_ALERT and the
+    ALERT_BEEP switch, so the two scripts' alerts read alike on screen.
+
+    THE BEEP IS IN ITS OWN try/except. A client that cannot sound one must
+    still print the line; losing the message because the ding failed would
+    be exactly backwards.
+
+    NOT THROUGH chat(). This fires when a species has run out of deeds and
+    every further tame of it is wasted, which is the one thing TALK 0 must
+    never swallow.
+    """
+    log("*** %s ***" % text, HUE_ALERT)
+    if ALERT_BEEP:
+        try:
+            Misc.Beep()
+        except Exception:
+            pass
 
 # =============================================================================
 # THE JOURNAL - HEARING A TAME LAND
@@ -976,6 +1030,15 @@ def scan_deeds(full=False):
         if progress and SKIP_FULL_DEEDS and progress[0] >= progress[1]:
             debug("%s deed is full (%d/%d) - skipping it."
                   % (species["name"], progress[0], progress[1]), HUE_WARN)
+            # THE FORK CLAIMS IT INSTEAD OF ONLY PASSING IT OVER.
+            # SKIP_FULL_DEEDS skips a full deed for ever, so one that
+            # filled in an earlier session - or arrived already full -
+            # is never seen by the fill path, which only ever watches a
+            # deed finish under an animal. claim_deed() does nothing
+            # unless CLAIM_FULL_DEEDS is on, and remembers each serial,
+            # so a shard that leaves a claimed deed in the pack cannot
+            # have it clicked again on every rescan.
+            claim_deed(species["name"], item.Serial)
             continue
 
         if SKIP_ABOVE_SKILL and species["min_tame"] > skill:
@@ -1009,7 +1072,7 @@ def scan_deeds(full=False):
     return len(_active)
 
 
-def rescan(reason):
+def rescan(reason, announce=True):
     global _last_scan
     _last_scan = time.time()
     before = sorted(_active)
@@ -1023,7 +1086,15 @@ def rescan(reason):
     # FORCED, because the set changing is news whether or not the rendered
     # text happens to differ: a deed swapped for another at the same progress
     # reads the same and is not the same.
-    if after != before:
+    #
+    # ANNOUNCE=FALSE IS FOR THE POST-FILL RESCAN ONLY. consider() always says
+    # its piece straight afterwards - the fill line carrying the deed's
+    # progress, and, when that fill finished the species off, the alert and
+    # the list of what is still deeded. Reporting here as well put "Deeds:
+    # none in your pack" on screen BEFORE the line explaining that a deed had
+    # just been completed, which reads as the deeds having vanished. Found by
+    # rendering the transcript; every test passed.
+    if after != before and announce:
         deed_report(reason, force=True)
     return count
 # =============================================================================
@@ -1404,6 +1475,69 @@ def deed_status(species_name):
     return " [%d/%d]" % (progress[0], progress[1])
 
 
+def claim_deed(name, deed_serial):
+    """Double-click one filled deed, if CLAIM_FULL_DEEDS says to.
+
+    True only if it actually clicked something.
+
+    ONCE PER SERIAL, EVER. If this shard does not consume a deed when it is
+    claimed, the deed stays in the pack reading full - and rescan() runs
+    after every single fill, so without _claimed it would be clicked again
+    on every one of them.
+
+    A DEED THAT IS ALREADY GONE IS NOT A FAULT. The ordinary case for a
+    shard that consumes the deed as it completes is that there is nothing
+    left to click by the time we look, so that is reported through chat()
+    and not as a warning.
+    """
+    if not CLAIM_FULL_DEEDS or not deed_serial:
+        return False
+    if deed_serial in _claimed:
+        return False
+    _claimed.add(deed_serial)
+    deed = Items.FindBySerial(deed_serial)
+    if deed is None:
+        chat("The full %s deed is already gone - nothing to double-click."
+             % name)
+        return False
+    try:
+        Items.UseItem(deed_serial)
+    except Exception as err:
+        log("Could not double-click the full %s deed: %r" % (name, err),
+            HUE_BAD)
+        return False
+    Misc.Pause(CLAIM_PAUSE_MS)
+    log("Double-clicked the completed %s deed (CLAIM_FULL_DEEDS)." % name,
+        HUE_GOOD)
+    return True
+
+
+def finished_species(name, deed_serial):
+    """That species' LAST deed just filled. Claim it and say so, loudly.
+
+    THE ONE THING YOU HAVE TO ACT ON. Every further tame of this creature
+    is wasted until another of its deeds is in your pack, and the script
+    cannot tell you any later than now - so this goes through alert(),
+    which beeps, and never through chat().
+
+    HOW "no more of that type" IS KNOWN. scan_deeds() keeps the FIRST deed
+    per species and skips a full one, so the rescan consider() has just run
+    would have picked up a spare if you were carrying one. The species
+    being absent from _active afterwards is precisely "there is no other
+    deed for it in the pack".
+    """
+    claim_deed(name, deed_serial)
+    alert("That was your LAST %s deed. Stop taming any more %s until you "
+          "put another %s deed in your backpack - anything you tame now is "
+          "wasted." % (name, name, name))
+    if _active:
+        log("   Move on to these, they are still deeded: %s" % deed_line(),
+            HUE_GOOD)
+    else:
+        log("   Nothing else is deeded. Put a deed in your pack and this "
+            "will pick it up on its own.", HUE_WARN)
+
+
 def deed_line():
     """Every deed in the pack and how far along it is, as one string."""
     if not _active:
@@ -1498,6 +1632,11 @@ def consider(serial):
         return "wait"
 
     chat("Filling the %s deed%s." % (name, deed_status(name)))
+    # BEFORE add_to_deed, NOT AFTER. The rescan below is what drops a
+    # now-full species out of _active, so afterwards there is no entry left
+    # to read the finished deed's serial from.
+    _entry = _active.get(name)
+    _deed_serial = _entry["deed"] if _entry else 0
     if not add_to_deed(name, serial):
         _tries[serial] = _tries.get(serial, 0) + 1
         if _tries[serial] < FILL_ATTEMPTS:
@@ -1513,7 +1652,7 @@ def consider(serial):
 
     spend_credit()
     _filled[0] += 1
-    rescan("after a fill")
+    rescan("after a fill", announce=False)
     # THE ONE LINE PER ANIMAL, at every talk level, because this is the thing
     # you are watching for. add_to_deed() used to say "added to its taming
     # order" as well and now says that through chat(), so at TALK 0 a fill is
@@ -1526,6 +1665,7 @@ def consider(serial):
         # shard consumed it. Worth saying, rather than showing as a blank.
         log("%s -> its taming order, which is now done. %d deeded this run."
             % (name, _filled[0]), HUE_GOOD)
+        finished_species(name, _deed_serial)
     # THE REPORT COUNTS AS SAID, without saying it. The line above already
     # carries this species and its progress, and without this the heartbeat
     # would notice the change and print the whole report straight after every

@@ -18,9 +18,11 @@ of a live Slasher of Veils:
 """
 
 import math
+import ast
 import os
 import re
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, os.pardir, "Scripts", "COVFarm.py")
@@ -79,6 +81,8 @@ class Mob(object):
 
 
 MOBS = []
+SKILLS_USED = []
+SKILL_REPLIES = []      # what the server says next time a skill is used
 
 
 class StubMisc(object):
@@ -136,6 +140,17 @@ class StubPlayer(object):
 
     def ChatSay(self, a, b=None):
         SAID.append(b if b is not None else a)
+
+    def UseSkill(self, name):
+        SKILLS_USED.append(name)
+        # The server answers AFTER the skill is used. Planting the reply up
+        # front instead would be read as a stale line and dropped - which is
+        # correct of the script, and makes a test written that way a lie.
+        stamp = (max([e.Timestamp for e in JOURNAL.entries] or [0.0])) + 1.0
+        for text in SKILL_REPLIES:
+            JOURNAL.entries.append(Entry(text, stamp))
+            stamp += 0.1
+        del SKILL_REPLIES[:]
 
     def Run(self, direction):
         STEPS.append(direction)
@@ -1428,6 +1443,591 @@ m47["CHEST_ACTION"] = "key"
 m47["Misc"].WaitForContext = lambda i, d, sc=None: []
 check("nothing handled", m47["handle_chests"](), 0)
 check("and NOT quietly binned instead", MOVES, [])
+
+
+print()
+print("=" * 100)
+print("10. THE EIGHT LINES - Nether Blast fires on a heading, not at a point")
+print("=" * 100)
+m = load()
+
+# The script's own direction table has to agree with the one this file uses
+# to move the stub player, or every movement test here is measuring itself.
+check("the test's deltas are the script's",
+      m["DIRECTION_DELTA"], DIRECTION_DELTA)
+check("and the reverse table is built from it, not written twice",
+      m["DELTA_DIRECTION"],
+      dict((v, k) for k, v in DIRECTION_DELTA.items()))
+
+# UO measures range as the longer leg. Five east and five south is FIVE
+# away, not seven - and that is exactly where this spell's diagonals put
+# you, so a Euclidean measure would read every diagonal as out of the band.
+check("diagonal 5,5 is 5 away in UO", m["chebyshev"](5, 5), 5)
+check("not the hypotenuse", m["chebyshev"](5, 5) == 7, False)
+check("3,4 is 4 away", m["chebyshev"](3, 4), 4)
+check("negatives measure the same", m["chebyshev"](-5, 5), 5)
+
+print()
+print("   -- which offsets can be hit --")
+for dx, dy, want, why in (
+        (5, 0, True, "straight east"),
+        (-5, 0, True, "straight west"),
+        (0, 5, True, "straight south"),
+        (0, -5, True, "straight north"),
+        (5, 5, True, "south-east diagonal"),
+        (-5, 5, True, "south-west diagonal"),
+        (5, -5, True, "north-east diagonal"),
+        (-5, -5, True, "north-west diagonal"),
+        (5, 1, False, "one off the row"),
+        (5, 2, False, "two off the row"),
+        (5, 4, False, "one off the diagonal"),
+        (1, 5, False, "one off the column"),
+        (0, 0, False, "standing on it - no heading at all"),
+):
+    check("%-18s (%+d,%+d)" % (why, dx, dy), m["aligned"](dx, dy), want)
+
+print()
+print("   -- how far off the nearest line, which is also how many steps --")
+for dx, dy, want in ((5, 0, 0), (5, 5, 0), (5, 1, 1), (5, 2, 2),
+                     (5, 4, 1), (2, 5, 2), (7, 3, 3)):
+    check("(%+d,%+d) is %d off" % (dx, dy, want),
+          m["misalignment"](dx, dy), want)
+
+print()
+print("   -- the band is NEVER given up to reach a line --")
+# Off the line AND at the edge of the band: the step has to keep the band.
+for dx, dy in ((5, 2), (4, 2), (5, 1), (-5, 2), (2, -5), (4, 3)):
+    delta = m["best_step_offset"](dx, dy)
+    check("(%+d,%+d) picks a step" % (dx, dy), delta is not None, True)
+    ndx, ndy = dx - delta[0], dy - delta[1]
+    check("  ...and stays in the band", m["band_penalty"](
+        m["chebyshev"](ndx, ndy)), 0)
+    check("  ...and gets nearer the line",
+          m["misalignment"](ndx, ndy) < m["misalignment"](dx, dy), True)
+
+print()
+print("   -- already good: stand still rather than drift --")
+for dx, dy in ((5, 0), (0, 5), (4, 4), (5, 5), (-5, 0), (-4, -4)):
+    check("(%+d,%+d) needs no step" % (dx, dy),
+          m["best_step_offset"](dx, dy), None)
+
+print()
+print("   -- out of the band: that comes first, line or no line --")
+delta = m["best_step_offset"](19, 7)          # far away and off the line
+ndx, ndy = 19 - delta[0], 7 - delta[1]
+check("closes the gap", m["chebyshev"](ndx, ndy) < m["chebyshev"](19, 7), True)
+delta = m["best_step_offset"](1, 0)           # inside the floor
+ndx, ndy = 1 - delta[0], 0 - delta[1]
+check("backs off the floor", m["chebyshev"](ndx, ndy) > 1, True)
+
+print()
+print("   -- a blocked step is not tried twice running --")
+blocked = m["best_step_offset"](5, 2, blocked=[m["best_step_offset"](5, 2)])
+check("something else is chosen", blocked != m["best_step_offset"](5, 2), True)
+check("and it is still a step", blocked is not None, True)
+
+print()
+print("   -- KEEP_ALIGNED off goes back to the old band-only behaviour --")
+m2 = load()
+m2["KEEP_ALIGNED"] = False
+check("off the line is fine when it is off",
+      m2["best_step_offset"](5, 2), None)
+check("and position_status says ready",
+      m2["position_status"](Mob(x=746, y=479), True), "ready")
+
+print()
+print("   -- it converges from anywhere, into the band AND onto a line --")
+m3 = load()
+for start in ((741, 477), (746, 479), (745, 480), (760, 490), (738, 470)):
+    mob3 = Mob(x=741, y=477)
+    del MOBS[:]
+    MOBS.append(mob3)
+    m3["Player"].Position = Point(start[0], start[1])
+    for _ in range(60):
+        if m3["hold_distance"](mob3):
+            break
+    dx = mob3.Position.X - m3["Player"].Position.X
+    dy = mob3.Position.Y - m3["Player"].Position.Y
+    gap = m3["chebyshev"](dx, dy)
+    check("from %s: in the band" % (start,), 4 <= gap <= 5, True)
+    check("from %s: on a line" % (start,), m3["aligned"](dx, dy), True)
+
+print()
+print("   -- enforce_distance still parks at the FAR edge, now on a line --")
+m4 = load()
+mob4 = Mob(x=741, y=477)
+del MOBS[:]
+MOBS.append(mob4)
+m4["Player"].Position = Point(745, 479)         # gap 4, two off the line
+for _ in range(40):
+    if m4["correct_position"](mob4, prefer=m4["DISTANCE_MAX"]):
+        break
+dx = mob4.Position.X - m4["Player"].Position.X
+dy = mob4.Position.Y - m4["Player"].Position.Y
+check("parked at the far edge", m4["chebyshev"](dx, dy), 5)
+check("and on a line", m4["aligned"](dx, dy), True)
+
+print()
+print("   -- the opener does not need a line; the attack does --")
+m5 = load()
+check("Nether Blast fires on lines", m5["spell_needs_line"](m5["SPELL_ATTACK"]),
+      True)
+check("Wildfire is a field, so it does not",
+      m5["spell_needs_line"](m5["SPELL_OPENER"]), False)
+offline = Mob(x=746, y=479)                      # gap 5, two off the line
+del MOBS[:]
+MOBS.append(offline)
+m5["Player"].Position = Point(741, 477)
+check("off the line, a line spell waits",
+      m5["position_status"](offline, True), "line")
+check("off the line, the opener is happy",
+      m5["position_status"](offline, False), "ready")
+onbad = Mob(x=760, y=477)
+check("out of the band, neither casts",
+      m5["position_status"](onbad, False), "band")
+
+print()
+print("=" * 100)
+print("11. DISCORDANCE - played when it spawns, and never a gate on the kill")
+print("=" * 100)
+
+
+def lute(serial=0x50001000):
+    return PackItem(serial, 0x0EB3, 0, "a lute")
+
+
+def say(m, *lines):
+    """Queue what the server will answer when the skill is next played."""
+    del SKILL_REPLIES[:]
+    SKILL_REPLIES.extend(lines)
+
+
+m = load()
+del MOBS[:]
+boss = Mob()
+MOBS.append(boss)
+m["Player"].Position = Point(746, 477)
+del PACK[:]
+PACK.append(lute())
+check("an instrument in the pack is found",
+      m["find_instrument"]().Name, "a lute")
+del PACK[:]
+check("and none is None", m["find_instrument"](), None)
+
+print()
+print("   -- without one the skill is never even used --")
+m6 = load()
+del MOBS[:]
+MOBS.append(Mob())
+del PACK[:]
+del SKILLS_USED[:]
+check("answers noinstrument", m6["discord_target"](boss.Serial),
+      "noinstrument")
+check("and nothing was played", SKILLS_USED, [])
+
+print()
+print("   -- the happy path --")
+m7 = load()
+del MOBS[:]
+MOBS.append(boss)
+m7["Player"].Position = Point(746, 477)
+del PACK[:]
+PACK.append(lute())
+del SKILLS_USED[:]
+del TARGETED[:]
+TARGET.has = False
+TARGET.opens = True
+say(m7, "You play jarring music, suppressing your target's strength.")
+check("answers discorded", m7["discord_target"](boss.Serial), "discorded")
+check("the skill was used", SKILLS_USED, ["Discordance"])
+check("and it was aimed at the monster", TARGETED, [(boss.Serial,)])
+
+print()
+print("   -- already in discord counts as done, not as a failure --")
+m8 = load()
+del MOBS[:]
+MOBS.append(boss)
+m8["Player"].Position = Point(746, 477)
+del PACK[:]
+PACK.append(lute())
+TARGET.has = False
+say(m8, "Your target is already in discord.")
+check("answers discorded", m8["discord_target"](boss.Serial), "discorded")
+
+print()
+print("   -- hopeless is remembered so it is not tried again --")
+m9 = load()
+del MOBS[:]
+MOBS.append(boss)
+m9["Player"].Position = Point(746, 477)
+del PACK[:]
+PACK.append(lute())
+TARGET.has = False
+say(m9, "A song of discord would have no effect on that.")
+state = {"tries": 0, "landed": False, "done": False, "at": 0.0}
+check("answers hopeless", m9["play_discord"](state, boss.Serial), "hopeless")
+check("and will not be tried again", m9["discord_due"](state), False)
+
+print()
+print("   -- the instrument picker is answered when it appears --")
+m10 = load()
+del MOBS[:]
+MOBS.append(boss)
+m10["Player"].Position = Point(746, 477)
+del PACK[:]
+PACK.append(lute(0x50001234))
+TARGET.has = False
+del TARGETED[:]
+say(m10, "What instrument shall you play?",
+    "You play jarring music, suppressing your target's strength.")
+check("answers discorded", m10["discord_target"](boss.Serial), "discorded")
+check("the instrument was targeted first, then the monster",
+      TARGETED, [(0x50001234,), (boss.Serial,)])
+
+print()
+print("   -- an answer nobody recognises PRINTS what the server said --")
+m11 = load()
+del MOBS[:]
+MOBS.append(boss)
+m11["Player"].Position = Point(746, 477)
+del PACK[:]
+PACK.append(lute())
+TARGET.has = False
+m11["DISCORD_RESULT_MS"] = 300
+del MSGS[:]
+say(m11, "You bellow tunelessly at the veils.")
+check("answers failed", m11["discord_target"](boss.Serial), "failed")
+check("and says what it heard",
+      any("bellow tunelessly" in x for x in MSGS), True)
+check("and which setting to fix",
+      any("DISCORD_MSG_" in x for x in MSGS), True)
+
+print()
+print("   -- it gives up after DISCORD_ATTEMPTS and gets on with the fight --")
+m12 = load()
+del MOBS[:]
+MOBS.append(boss)
+m12["Player"].Position = Point(746, 477)
+del PACK[:]
+PACK.append(lute())
+m12["DISCORD_RESULT_MS"] = 100
+m12["DISCORD_ATTEMPTS"] = 2
+state = {"tries": 0, "landed": False, "done": False, "at": 0.0}
+check("due at the start", m12["discord_due"](state), True)
+TARGET.has = False
+m12["play_discord"](state, boss.Serial)
+check("still due after one failure", m12["discord_due"](state), True)
+TARGET.has = False
+m12["play_discord"](state, boss.Serial)
+check("given up after two", m12["discord_due"](state), False)
+
+print()
+print("   -- off by config means off --")
+m13 = load()
+m13["DISCORD_ENABLED"] = False
+check("never due", m13["discord_due"](
+    {"tries": 0, "landed": False, "done": False, "at": 0.0}), False)
+
+print()
+print("   -- landed once is once: no recast unless asked for --")
+m14 = load()
+m14["DISCORD_RECAST_MS"] = 0
+check("not due again",
+      m14["discord_due"]({"tries": 0, "landed": True, "done": False,
+                          "at": time.time() - 600}), False)
+m14["DISCORD_RECAST_MS"] = 1000
+check("due again when a recast interval is set",
+      m14["discord_due"]({"tries": 0, "landed": True, "done": False,
+                          "at": time.time() - 600}), True)
+check("but not before it has elapsed",
+      m14["discord_due"]({"tries": 0, "landed": True, "done": False,
+                          "at": time.time()}), False)
+
+
+print()
+print("   -- a pack full of other things does not count as an instrument --")
+m16 = load()
+del PACK[:]
+PACK.append(PackItem(0x50002001, 0x0E41, 0, "a chest"))
+PACK.append(PackItem(0x50002002, 0x1BF2, 0, "iron ingots"))
+check("no instrument among them", m16["find_instrument"](), None)
+PACK.append(lute(0x50002003))
+found = m16["find_instrument"]()
+check("the lute is picked out of the pile", found.Name, "a lute")
+check("by its graphic, not its place in the pack", found.Serial, 0x50002003)
+
+print()
+print("   -- giving up after DISCORD_ATTEMPTS is said out loud --")
+m17 = load()
+del MOBS[:]
+MOBS.append(boss)
+m17["Player"].Position = Point(746, 477)
+del PACK[:]
+PACK.append(lute())
+m17["DISCORD_RESULT_MS"] = 100
+m17["DISCORD_ATTEMPTS"] = 2
+del MSGS[:]
+state = {"tries": 0, "landed": False, "done": False, "at": 0.0}
+TARGET.has = False
+m17["play_discord"](state, boss.Serial)
+check("nothing said after the first failure",
+      any("did not take" in x for x in MSGS), False)
+TARGET.has = False
+m17["play_discord"](state, boss.Serial)
+check("but it says so once it has run out of tries",
+      any("did not take in 2 attempts" in x for x in MSGS), True)
+check("and marks itself done", state["done"], True)
+
+print()
+print("   -- the instrument list agrees with FillTameDeeds.py --")
+m15 = load()
+other = os.path.join(HERE, os.pardir, "Scripts", "FillTameDeeds.py")
+with open(other, encoding="utf-8") as fh:
+    tree = ast.parse(fh.read())
+theirs = None
+for node in tree.body:
+    if (isinstance(node, ast.Assign) and len(node.targets) == 1
+            and getattr(node.targets[0], "id", None) == "INSTRUMENT_IDS"):
+        theirs = ast.literal_eval(node.value)
+check("FillTameDeeds has a list", bool(theirs), True)
+check("and this script's is the same", sorted(m15["INSTRUMENT_IDS"]),
+      sorted(theirs or []))
+
+
+
+print()
+print("=" * 100)
+print("12. WALLS - a heading that does not move us is not tried again")
+print("=" * 100)
+
+
+class Blocker(StubPlayer):
+    """A player that refuses certain headings and SAYS IT MOVED ANYWAY.
+
+    That last part is the whole bug being fixed: Player.Run answers True for
+    a step the server then refuses, so the only honest test of whether a
+    step worked is whether the position changed. Blocking by heading rather
+    than by map coordinate is also what the script can actually observe - it
+    never learns where a wall is, only that a step did not happen.
+    """
+
+    def __init__(self, x=746, y=477, refuse=()):
+        StubPlayer.__init__(self)
+        self.Position = Point(x, y)
+        self.refuse = set(refuse)
+
+    def Run(self, direction):
+        STEPS.append(direction)
+        delta = DIRECTION_DELTA[direction]
+        if delta in self.refuse:
+            return True                      # "fine", but nothing moves
+        self.Position.X += delta[0]
+        self.Position.Y += delta[1]
+        return True
+
+
+def pinned_run(m, player, mob, ticks=14):
+    """Tick the correction and report which headings were attempted."""
+    m["Player"] = player
+    m["forget_walls"]()
+    del STEPS[:]
+    for _ in range(ticks):
+        m["correct_position"](mob)
+    return list(STEPS)
+
+
+print("   -- one blocked heading: it tries it once, then goes round it --")
+m = load()
+mob = Mob(x=743, y=477)                      # gap 3 - inside the floor
+del MOBS[:]
+MOBS.append(mob)
+player = Blocker(x=746, y=477, refuse=[(1, 0)])
+tried = pinned_run(m, player, mob)
+check("the first thing it tries is straight away from it", tried[0], "East")
+check("but it does not try it over and over",
+      len([t for t in tried if t == "East"]) <= 2, True)
+dx = mob.Position.X - player.Position.X
+dy = mob.Position.Y - player.Position.Y
+check("it got into the band anyway", 4 <= m["chebyshev"](dx, dy) <= 5, True)
+check("and onto a firing line", m["aligned"](dx, dy), True)
+
+print()
+print("   -- with no memory at all it pushes into the same wall for ever --")
+print("      (this is the behaviour being fixed, driven directly)")
+m2 = load()
+mob2 = Mob(x=743, y=477)
+del MOBS[:]
+MOBS.append(mob2)
+player2 = Blocker(x=746, y=477, refuse=[(1, 0)])
+del STEPS[:]
+for _ in range(14):
+    dx = mob2.Position.X - player2.Position.X
+    dy = mob2.Position.Y - player2.Position.Y
+    delta = m2["best_step_offset"](dx, dy)   # nothing remembered
+    if delta is None:
+        break
+    player2.Run(m2["DELTA_DIRECTION"][delta])
+check("the same blocked heading, every single tick", len(set(STEPS)), 1)
+check("fourteen of them", len(STEPS), 14)
+check("and it never moved an inch",
+      (player2.Position.X, player2.Position.Y), (746, 477))
+
+print()
+print("   -- a flat wall with the boss dead ahead: nowhere to go --")
+print("      it says so once instead of pushing into it")
+m3 = load()
+mob3 = Mob(x=743, y=477)
+del MOBS[:]
+MOBS.append(mob3)
+# Every heading that would gain ground is into the wall. Sliding north or
+# south keeps the gap at 3, so there is genuinely no step that helps.
+flat = Blocker(x=746, y=477, refuse=[(1, 0), (1, -1), (1, 1)])
+del MSGS[:]
+tried = pinned_run(m3, flat, mob3, ticks=30)
+check("it said it was pinned", any("Pinned" in x for x in MSGS), True)
+check("exactly once, not thirty times",
+      len([x for x in MSGS if "Pinned" in x]), 1)
+check("and it stopped trying", m3["correct_position"](mob3), True)
+check("having tried each way out at most twice",
+      max(len([t for t in tried if t == name])
+          for name in set(tried)) <= 2, True)
+
+print()
+print("   -- boxed in on every side --")
+m4 = load()
+mob4 = Mob(x=743, y=477)
+del MOBS[:]
+MOBS.append(mob4)
+boxed = Blocker(x=746, y=477, refuse=DIRECTION_DELTA.values())
+del MSGS[:]
+pinned_run(m4, boxed, mob4, ticks=20)
+check("it gave up rather than flailing", m4["correct_position"](mob4), True)
+check("and said so once", len([x for x in MSGS if "Pinned" in x]), 1)
+
+print()
+print("   -- a wall is forgotten again, because the monster moves --")
+m5 = load()
+m5["WALL_MEMORY_MS"] = 0                     # everything is already stale
+m5["_walls"][(1, 0)] = time.time()
+check("nothing is remembered once it has aged out", m5["blocked_now"](), set())
+m6 = load()
+m6["WALL_MEMORY_MS"] = 60000
+m6["_walls"][(1, 0)] = time.time()
+check("and it IS remembered while it is fresh",
+      m6["blocked_now"](), set([(1, 0)]))
+
+print()
+print("   -- a step that WORKS clears the heading again --")
+m7 = load()
+mob7 = Mob(x=743, y=477)
+del MOBS[:]
+MOBS.append(mob7)
+free = Blocker(x=746, y=477)                 # nothing refused
+m7["Player"] = free
+m7["forget_walls"]()
+m7["_walls"][(1, 0)] = time.time()           # pretend east failed before
+m7["correct_position"](mob7)                 # takes some step
+m7["correct_position"](mob7)                 # judges it: it moved
+check("a heading that moved us is not held against us",
+      (1, 0) in m7["blocked_now"]() and free.Position.X == 746, False)
+
+print()
+print("   -- fleeing avoids walls too; it runs at low health --")
+m8 = load()
+
+
+def gains(m, dx, dy, blocked=()):
+    """Did the chosen flee step actually put more tiles between us?
+
+    The property, not a particular heading: stepping straight away from
+    something due west and stepping away diagonally both gain the same
+    number of tiles in UO, so pinning one of them would only be pinning
+    this function's tie-break.
+    """
+    delta = m["best_flee_offset"](dx, dy, blocked=blocked)
+    if delta is None:
+        return None
+    return (m["chebyshev"](dx - delta[0], dy - delta[1])
+            > m["chebyshev"](dx, dy))
+
+
+check("the flee step gains ground", gains(m8, -8, 0), True)
+first = m8["best_flee_offset"](-8, 0)
+check("with that one blocked it picks another",
+      m8["best_flee_offset"](-8, 0, blocked=[first]) != first, True)
+check("and that one gains ground too",
+      gains(m8, -8, 0, blocked=[first]), True)
+check("it ignores the band - every tile counts when running",
+      gains(m8, -1, 0), True)
+check("boxed in on every side it has nothing to offer",
+      m8["best_flee_offset"](-8, 0, blocked=m8["STEP_DELTAS"]), None)
+
+
+print()
+print("   -- a flee past a blocked heading still gets away --")
+m10 = load()
+mob10 = Mob(x=741, y=477)
+del MOBS[:]
+MOBS.append(mob10)
+# Refuse the heading best_flee_offset actually reaches for FIRST, or the
+# test proves nothing: with the monster due west, stepping away north-east
+# gains the same six tiles as stepping away due east, so blocking only due
+# east leaves the preferred step open and the memory never has to work.
+runner = Blocker(x=746, y=477, refuse=[(1, -1)])
+m10["Player"] = runner
+m10["forget_walls"]()
+del STEPS[:]
+check("it got clear", m10["flee_from"](mob10), True)
+check("to the configured distance",
+      m10["chebyshev"](mob10.Position.X - runner.Position.X,
+                       mob10.Position.Y - runner.Position.Y)
+      >= m10["FLEE_DISTANCE"], True)
+check("without pushing into the wall over and over",
+      len([s for s in STEPS if s == "Right"]) <= 2, True)
+
+print()
+print("   -- and a boxed-in flee gives up instead of hanging --")
+m11 = load()
+mob11 = Mob(x=741, y=477)
+del MOBS[:]
+MOBS.append(mob11)
+stuck = Blocker(x=746, y=477, refuse=DIRECTION_DELTA.values())
+m11["Player"] = stuck
+m11["forget_walls"]()
+# Misc.Pause is a no-op here, so the real clock is the only thing bounding
+# this loop - leaving it at the shipped 20s made the whole suite wait that
+# long, twenty-two times over, every mutation run.
+m11["FLEE_TIMEOUT_MS"] = 200
+check("it answers False rather than spinning for ever",
+      m11["flee_from"](mob11), False)
+
+print()
+print("   -- a fight starts with no opinion about walls --")
+# Driven from the source: fight() is a ten-minute loop and there is no
+# honest way to run it here, but the call either happens or it does not.
+m12 = load()
+with open(SCRIPT, encoding="utf-8") as fh:
+    tree = ast.parse(fh.read())
+called = set()
+for node in ast.walk(tree):
+    if isinstance(node, ast.FunctionDef) and node.name == "fight":
+        for inner in ast.walk(node):
+            if isinstance(inner, ast.Call) and isinstance(inner.func,
+                                                          ast.Name):
+                called.add(inner.func.id)
+check("fight() clears the walls it learned last time",
+      "forget_walls" in called, True)
+check("and it does ask for the song", "discord_due" in called, True)
+check("and judges the position per spell", "position_status" in called, True)
+
+print()
+print("   -- walls are forgotten between fights --")
+m9 = load()
+m9["_walls"][(1, 0)] = time.time()
+m9["_align"]["pinned"] = True
+m9["forget_walls"]()
+check("a new fight starts with no opinion", m9["blocked_now"](), set())
+check("and nothing still pinned", m9["_align"]["pinned"], False)
 
 print()
 print("=" * 100)

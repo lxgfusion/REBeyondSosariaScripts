@@ -101,13 +101,27 @@
 #   sizing the batch. The odds on that screen describe the future apply run
 #   this is stocking for, not anything this script is about to do.
 #
-# WHAT IT ALREADY HAS IN STOCK IS COUNTED FIRST
+# THE KEY'S OWN STOCK IS IGNORED, SO FOUR SETS MEANS FOUR BATCHES
 #
-#   Runes already in the key, and any in the pack, are subtracted before
-#   anything is crafted - so running it twice against the same gear does not
-#   craft the batch twice. They are COUNTED, not withdrawn: the apply flow
-#   pulls them out because a rune must be in the pack to be used, and this
-#   one has no reason to take them out only to put them back.
+#   IGNORE_STORED_RUNES, on by default: every estimate, and the craft
+#   itself, prices the FULL amount for the item count you set, as though
+#   the Runecrafting Storage held none of these runes. Nothing is pulled out
+#   of the key either way - this script only ever puts runes in.
+#
+#   WHY THAT IS THE RIGHT DEFAULT HERE. Everything this script crafts goes
+#   into that key, so the key is holding the LAST run's runes when the next
+#   one starts. Subtracting them is correct in the apply fork, where they
+#   are about to be spent; here it meant the second batch of the same gear
+#   crafted nothing and called that success - "i sometimes have to make 4 of
+#   the same thing".
+#
+#   Finished runes loose in your BACKPACK still count, and are still used
+#   first. In practice the pack is empty when a run starts, because the
+#   closing absorb files everything into the key.
+#
+#   The journal still tells you what the key holds, so you can see what is
+#   being ignored. Set IGNORE_STORED_RUNES = False in this file for the old
+#   behaviour: the pack and the key both subtracted.
 #
 # SETUP, RUNES AND KEYS are identical to the fork's: the same two runebook
 # runes in one folder ('Home' and 'Scribe'), the same Reagent Keys and
@@ -982,6 +996,34 @@ RUNE_WITHDRAW_AMOUNT = 60000   # ALWAYS THE MAX (2026-09-16), per the user: "jus
 # tunic -- so while the weight limit applies, withdraw_runes_from_storage() asks for what the stat needs, no more
 # than the pack can carry at RUNE_STONES_EACH; the mid-batch top-up comes back for more if the breaks run long.
 RUNE_STONES_EACH = 1           # one rune's weight -- the step craft_n_runes() measures as THE PACK'S OWN WEIGHT
+
+# CRAFT AS IF THE KEY WERE EMPTY (2026-11-12), per the user: "i want it to always assume we have
+# no runes stored and to craft the full amount for the designated number of items, i sometimes
+# have to make 4 of the same thing."
+#
+# WHY IT IS ON BY DEFAULT HERE AND WOULD NOT BE IN THE APPLY FORK. This script's output goes INTO
+# the Runecrafting Storage, so the key is holding the LAST run's runes when the next one starts.
+# Subtracting them is correct where they are about to be spent; here it means the second batch of
+# the same gear crafts nothing and reports that as success. Four sets of the same thing is four
+# full batches.
+#
+# WHAT IT CHANGES, in exactly two places
+#   * prepare_and_store_one_stat() subtracts only what is in the PACK, so the craft size is the
+#     full amount the simulation asked for.
+#   * stored_rune_count() reads the row as 0, which is the single chokepoint every estimate,
+#     preview, odds table and working-set size reaches the key through - so the cost on the
+#     screen is the cost of the batch it is about to make.
+#
+# NOTHING IS WITHDRAWN EITHER WAY. This fork never pulls finished runes out of the key; it is
+# putting them in. The count is read, never moved - see runes_already_held().
+#
+# WHAT IT DOES NOT CHANGE. Finished runes already loose in your BACKPACK still count and are
+# still used first, and the journal still reports what the key holds. The ask was about the key,
+# and the pack is normally empty when a run starts because the closing absorb files everything
+# into it.
+#
+# False restores the old behaviour exactly: pack plus key, both subtracted.
+IGNORE_STORED_RUNES = True
 
 # RESTOCK TARGET (2026-09-15), per the user: "we'll probably default it to 10k, but move it
 # some for testing." This is the STORED charge balance we buy up to -- not a purchase count,
@@ -3202,8 +3244,27 @@ def stored_rune_row(property_def):
     return None
 
 
+_IGNORED_STOCK_SAID = []       # one announcement a run, not one per estimate
+
+
 def stored_rune_count(property_def):
-    """Finished runes for this property sitting in the Runecrafting Storage, as of the last scan."""
+    """Finished runes for this property sitting in the Runecrafting Storage, as of the last scan.
+
+    THE ONE CHOKEPOINT. available_rune_amount() is the single definition every estimate, preview,
+    odds table and working-set size reads the storage through, and it reads it through here -- so
+    IGNORE_STORED_RUNES is honoured in one place rather than at six call sites, none of which can
+    then be missed when a seventh appears.
+
+    SAID ONCE A RUN. This is called several times per requested stat; a line per call would bury
+    the preview it is explaining."""
+    if IGNORE_STORED_RUNES:
+        if not _IGNORED_STOCK_SAID:
+            _IGNORED_STOCK_SAID.append(True)
+            log("IGNORE_STORED_RUNES is on: crafting the FULL amount for the item count you set, "
+                "as though {} held none of these runes. Finished runes in your BACKPACK still "
+                "count. Turn it off in this file to subtract the key's stock again."
+                .format(RUNECRAFTING_STORAGE_NAME))
+        return 0
     row = stored_rune_row(property_def)
     if row is None:
         return 0
@@ -8994,7 +9055,11 @@ def prepare_and_store_one_stat(property_def, slot_def, target_stat,
         return False
 
     in_pack, in_store = runes_already_held(property_def)
-    have = in_pack + in_store
+    # THE POLICY LIVES HERE, NOT IN THE COUNTER (2026-11-12). runes_already_held() goes on
+    # reporting what is really in the key, because "you already hold 1,240 in the key" is worth
+    # reading even on a run that is deliberately ignoring it -- see IGNORE_STORED_RUNES. What
+    # changes is what the SUBTRACTION counts.
+    have = in_pack if IGNORE_STORED_RUNES else in_pack + in_store
     to_craft = max(0, runes_needed - have)
 
     # len(eligible), NOT the setting (2026-11-09). The pool above IS what the
@@ -9003,11 +9068,15 @@ def prepare_and_store_one_stat(property_def, slot_def, target_stat,
     # ever changed it between the two lines.
     log("Stocking for an ASSUMED {} '{}' item(s) at {} {} -- none of them "
         "has to be in your pack. The simulation says ~{} rune(s), counting "
-        "the ~{:.1f} expected to break on the way. You already hold {} ({} "
-        "in the pack, {} in the key)."
+        "the ~{:.1f} expected to break on the way. You already hold {} in "
+        "the pack and {} in the key{}."
         .format(len(eligible), slot_def["label"], target_stat,
                 property_def["label"], runes_needed, expected_broken,
-                have, in_pack, in_store))
+                in_pack, in_store,
+                " -- the key's stock is IGNORED, so the full batch is being "
+                "crafted (IGNORE_STORED_RUNES)" if IGNORE_STORED_RUNES
+                else ", so {} is counted as already done".format(
+                    in_pack + in_store)))
 
     if to_craft <= 0:
         log("Already stocked for this one -- crafting nothing.")

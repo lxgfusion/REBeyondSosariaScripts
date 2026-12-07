@@ -234,12 +234,19 @@ class StubTarget(object):
 class StubMisc(object):
     def __init__(self):
         self.messages = []
+        self.beeps = 0
 
     def SendMessage(self, text, hue, flag):
         self.messages.append(text)
 
     def Pause(self, ms):
         pass
+
+    def Beep(self):
+        # alert() wraps this in try/except so a client that cannot sound one
+        # still prints the line. Without a stub here the call would raise and
+        # be swallowed, and the ding would be untestable.
+        self.beeps += 1
 
 
 class StubPlayer(object):
@@ -337,14 +344,19 @@ def code_only(text):
 # ===========================================================================
 
 # Everything this script is allowed to say to Razor. It reads the pack, reads
-# creatures, reads the journal, prints, pauses, double-clicks ONE deed and
-# answers ONE target cursor. Anything that moves the character, throws a
-# spell, swings at something, travels, or picks a fight is not on it.
+# creatures, reads the journal, prints, pauses, BEEPS, double-clicks deeds in
+# your own pack and answers ONE target cursor. Anything that moves the
+# character, throws a spell, swings at something, travels, or picks a fight is
+# not on it.
+#
+# Misc.Beep was added for alert(), which is HouseSignWatch.py's alert shape by
+# request. A sound cannot move the character or touch anything in the world,
+# which is the only reason it belongs here at all.
 ALLOWED_API = set("""
 Items.ApplyFilter Items.Filter Items.FindBySerial Items.GetPropStringList
 Items.UseItem Items.WaitForProps
 Journal.Clear Journal.GetJournalEntry Journal.Search
-Misc.Pause Misc.SendMessage
+Misc.Beep Misc.Pause Misc.SendMessage
 Mobiles.ApplyFilter Mobiles.Filter Mobiles.FindBySerial
 Mobiles.GetPropStringList Mobiles.SingleClick Mobiles.WaitForProps
 Player.Backpack Player.DistanceTo Player.GetSkillValue Player.IsGhost
@@ -383,8 +395,13 @@ def test_the_surface():
                       "PathFinding."):
         check("it never calls %s" % forbidden, forbidden in code, False)
 
-    check("exactly one double-click in the file (the deed)",
-          len(re.findall(r"Items\.UseItem\(", code)), 1)
+    # TWO DOUBLE-CLICKS, AND BOTH ARE DEEDS IN YOUR OWN PACK: the one being
+    # filled (deed_attempt) and a completed one being claimed (claim_deed).
+    # The count alone is the weak half of this check - a third could arrive
+    # anywhere - so the real guard is the WHERE check further down, which
+    # names the function each one is allowed to live in.
+    check("exactly two double-clicks in the file, both deeds",
+          len(re.findall(r"Items\.UseItem\(", code)), 2)
     check("exactly one target answered in the file (the deed's)",
           len(re.findall(r"Target\.TargetExecute\(", code)), 1)
 
@@ -393,15 +410,31 @@ def test_the_surface():
     check("none of the parent's hunting or combat work is here",
           sorted(set(names) & set(BANNED_FUNCTIONS)), [])
 
-    # Both of the one-offs have to sit in deed_attempt, which is the carried-
-    # over sequence confirmed in game.
-    for node in ast.parse(text).body:
+    # WHERE EACH ONE LIVES, which is the half of this that actually binds.
+    # The filling pair sit in deed_attempt, the carried-over sequence
+    # confirmed in game; the claim sits alone in claim_deed. Any UseItem
+    # anywhere else is a new capability and fails here.
+    tree = ast.parse(text)
+    for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == "deed_attempt":
             inner = ast.dump(node)
             check("the double-click is inside deed_attempt",
                   "UseItem" in inner, True)
             check("the target answer is inside deed_attempt",
                   "TargetExecute" in inner, True)
+        if isinstance(node, ast.FunctionDef) and node.name == "claim_deed":
+            inner = ast.dump(node)
+            check("the claim's double-click is inside claim_deed",
+                  "UseItem" in inner, True)
+            check("and it answers no target", "TargetExecute" in inner, False)
+
+    # NOWHERE ELSE. Named explicitly rather than inferred from the count, so
+    # a third UseItem cannot be smuggled in by deleting one of the two.
+    holders = sorted(n.name for n in tree.body
+                     if isinstance(n, ast.FunctionDef)
+                     and "UseItem" in ast.dump(n))
+    check("only those two functions double-click anything",
+          holders, ["claim_deed", "deed_attempt"])
 
 
 def test_main_only_scans_and_fills():
@@ -923,6 +956,214 @@ def test_a_fill_does_not_also_print_the_whole_report():
     check("the heartbeat then has nothing to add",
           m["deed_report"]("latest"), False)
 
+
+# ===========================================================================
+# 4c. THE CLAIM, AND THE ALERT WHEN A CREATURE RUNS OUT OF DEEDS
+# ===========================================================================
+#
+# Asked for together: a switch to double-click a completed deed, and - the
+# half that matters - being TOLD, at the moment it happens, that this
+# creature type has no deed left, so every further tame of it is wasted.
+# The alert is HouseSignWatch.py's shape by request: a *** line and a ding.
+
+def _deed(m, serial, species, at, of):
+    """Another deed in the pack, at a given progress."""
+    return m["Items"].add(StubItem(serial, "a taming order deed",
+                                   ["Level: 2", "Creature Type: %s" % species,
+                                    "Filled: %d/%d" % (at, of),
+                                    "Gold: 100%"],
+                                   m["Player"].Backpack.Serial))
+
+
+def _fill_and_complete(m, serial=0x50700):
+    """Tame a hind into the deed and have that deed read FULL afterwards,
+    which is what drops the species out of _active."""
+    arm(m, serial=serial)
+    deed = m["Items"].by_serial[0x40005001]
+
+    def consumed(s):
+        m["Mobiles"].remove(s)
+        deed._props = ["Level: 2", "Creature Type: Hind", "Filled: 60/60",
+                       "Gold: 100%"]
+
+    m["Target"].on_execute = consumed
+    m["Misc"].messages[:] = []
+    return m["consider"](serial)
+
+
+def test_the_last_deed_for_a_species_raises_an_alert():
+    """THE POINT OF THE WHOLE CHANGE. Nothing else tells you, and until you
+    put another deed in, every hind tamed from here is thrown away.
+
+    AT TALK 0 ON PURPOSE: the quiet is exactly when this would otherwise go
+    unnoticed.
+    """
+    m = fresh()
+    m["TALK"] = 0
+    verdict = _fill_and_complete(m)
+    said = "\n".join(m["Misc"].messages)
+
+    check("the fill still worked", verdict, "filled")
+    check("it dinged", m["Misc"].beeps, 1)
+    check("it raised a *** alert", "***" in said, True)
+    check("it named the species", "hind" in said.lower(), True)
+    check("it said to stop taming them", "Stop taming" in said, True)
+    check("and why - the tames are wasted", "wasted" in said, True)
+    check("and that a deed in the backpack fixes it",
+          "backpack" in said.lower(), True)
+
+
+def test_the_alert_says_what_you_can_still_tame():
+    """"let them know they can move on to the following creatures they do
+    have deeds for" - so the rest are named in the same breath."""
+    m = fresh()
+    # A DOG, NOT A KIRIN. Kirin's min_tame sits far above the stub player's
+    # 60.0, so SKIP_ABOVE_SKILL correctly refused to register that deed and
+    # the check below was asserting against a species the script had never
+    # taken. The fixture was wrong, not the script.
+    _deed(m, 0x40005002, "Dog", 4, 60)
+    m["rescan"]("another deed")
+    m["TALK"] = 0
+    check("the second deed really did register", "dog" in m["_active"], True)
+    _fill_and_complete(m)
+    said = "\n".join(m["Misc"].messages)
+    check("it points at what is still deeded",
+          "Move on to these" in said, True)
+    check("and names it", "dog" in said.lower(), True)
+
+
+def test_with_nothing_left_it_says_so_instead():
+    """The other branch. Offering an empty list would read as a bug."""
+    m = fresh()
+    m["TALK"] = 0
+    _fill_and_complete(m)
+    said = "\n".join(m["Misc"].messages)
+    check("no empty list is offered", "Move on to these" in said, False)
+    check("it says nothing else is deeded",
+          "Nothing else is deeded" in said, True)
+
+
+def test_a_spare_deed_means_no_alert():
+    """A SECOND HIND DEED IS NOT A STOPPING POINT. scan_deeds keeps the
+    first deed per species and treats the rest as spares, so the rescan
+    after the fill picks the spare up and the species never leaves _active.
+    Alerting here would be crying wolf."""
+    m = fresh()
+    _deed(m, 0x40005003, "Hind", 0, 60)
+    m["TALK"] = 0
+    _fill_and_complete(m)
+    said = "\n".join(m["Misc"].messages)
+    check("no ding", m["Misc"].beeps, 0)
+    check("no alert", "***" in said, False)
+    check("and it did not tell you to stop", "Stop taming" in said, False)
+
+
+def test_the_claim_is_off_by_default():
+    """Double-clicking a deed cannot be undone and what this shard does in
+    response has not been watched from here, so the switch ships off."""
+    m = fresh()
+    check("CLAIM_FULL_DEEDS ships off", m["CLAIM_FULL_DEEDS"], False)
+    _fill_and_complete(m)
+    check("the deed was clicked once, to fill it, and not again",
+          m["Items"].used.count(0x40005001), 1)
+
+
+def test_the_claim_double_clicks_the_finished_deed():
+    m = fresh()
+    m["CLAIM_FULL_DEEDS"] = True
+    m["TALK"] = 0
+    _fill_and_complete(m)
+    said = "\n".join(m["Misc"].messages)
+    # deed_attempt clicks it to open its target; claim_deed clicks it again
+    # to claim it. Two clicks of the same serial, and that is correct.
+    check("the finished deed was clicked again",
+          m["Items"].used.count(0x40005001), 2)
+    check("and it said so", "Double-clicked the completed" in said, True)
+
+
+def test_a_deed_is_never_claimed_twice():
+    """THE GUARD THAT MATTERS. If this shard does NOT consume a claimed deed
+    it stays in the pack reading full - and rescan() runs after every single
+    fill, so without _claimed it would be clicked on every one."""
+    m = fresh()
+    m["CLAIM_FULL_DEEDS"] = True
+    before = len(m["Items"].used)
+    check("the first claim clicks", m["claim_deed"]("hind", 0x40005001),
+          True)
+    check("exactly one click", len(m["Items"].used) - before, 1)
+    check("the second claim does not",
+          m["claim_deed"]("hind", 0x40005001), False)
+    check("and nothing more was clicked",
+          len(m["Items"].used) - before, 1)
+
+
+def test_a_deed_already_full_at_scan_time_is_claimed():
+    """SKIP_FULL_DEEDS passes a full deed over for ever, so one that filled
+    in an earlier session never reaches the fill path. The scan is the only
+    place that ever sees it."""
+    m = load()
+    m["CLAIM_FULL_DEEDS"] = True
+    _deed(m, 0x40005009, "Hind", 60, 60)
+    m["Items"].used = []
+    m["rescan"]("startup")
+    check("the already-full deed was claimed", m["Items"].used,
+          [0x40005009])
+    check("and it is not offered as a deed to fill",
+          "hind" in m["_active"], False)
+
+
+def test_the_fill_line_comes_before_the_alert():
+    """ORDER, NOT CONTENT - and content was all the other tests checked.
+
+    The first build said the right things in the wrong sequence:
+
+        Deeds (after a fill): none in your pack - put some in ...
+        hind -> its taming order, which is now done. 1 deeded this run.
+        *** That was your LAST hind deed ... ***
+
+    That opening line is the post-fill rescan noticing the species set
+    changed. It is true and it arrives before anything explains it, so it
+    reads as the deeds having vanished. Every test passed; only rendering
+    the transcript showed it.
+    """
+    m = fresh()
+    m["TALK"] = 0
+    _fill_and_complete(m)
+    said = m["Misc"].messages
+
+    check("three lines, no more", len(said), 3)
+    check("the fill is said first", "deeded this run" in said[0], True)
+    # NOT startswith("***"): every line carries the "[ManualTamer] " prefix
+    # that log() puts on, so the stars are inside the line, not at its head.
+    check("then the alert", "*** That was your LAST" in said[1], True)
+    check("then what to do next", "Nothing else is deeded" in said[2], True)
+
+    # THE REDUNDANT REPORT IS GONE. consider() says everything this would
+    # have said, in an order that makes sense.
+    check("the rescan does not also report",
+          [t for t in said if t.startswith("Deeds (after a fill)")], [])
+
+
+def test_other_rescans_still_report():
+    """announce=False is for the fill path ALONE. A deed appearing or
+    leaving is news nothing else would mention, and silencing that would
+    trade one bug for a quieter one."""
+    m = fresh()
+    m["Misc"].messages[:] = []
+    _deed(m, 0x40005002, "Dog", 4, 60)
+    m["rescan"]("a deed turned up")
+    # Again: the "[ManualTamer] " prefix means these are not at the head of
+    # the line.
+    check("a new deed is still announced",
+          [t for t in m["Misc"].messages if "Deeds (" in t] != [], True)
+
+
+def test_a_full_deed_is_left_alone_when_the_switch_is_off():
+    m = load()
+    _deed(m, 0x40005009, "Hind", 60, 60)
+    m["Items"].used = []
+    m["rescan"]("startup")
+    check("nothing was clicked", m["Items"].used, [])
 
 # ===========================================================================
 # 5. PREFLIGHT

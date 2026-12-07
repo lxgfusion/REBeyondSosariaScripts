@@ -1,0 +1,29 @@
+# Pet Command Center 2.1.0 - your pets.
+#
+# WRITTEN BY SETUP_MODE. Safe to edit by hand, and safe to delete: with this
+# file gone the script falls back to the PET_STATUES list inside itself.
+#
+# One pet per line. Only the id is required:
+#
+#     pet: whatever you want to call it | id=0x25AD
+#
+# Optional extras, in any order, separated by | :
+#
+#     hue=0x0AB0    Only needed to tell apart two items with the SAME id.
+#                   Leave it off. Dyeing a pet changes its statue's hue, and
+#                   a hue written down here is treated as a hint, not a rule.
+#     name=Fluffy   Only release items whose tooltip contains this text. This
+#                   is how you pick out one shrunken pet from ten, since they
+#                   all share id 0x2107.
+#     count=1       Release at most this many. Default: every one that matches.
+#
+# Park a pet without deleting the line by writing "pet off:" instead of "pet:".
+# Anything after a # is a comment. Blank lines are fine.
+#
+# Your shrink tool goes on its own line:
+#
+#     tool: id=0x1374
+
+version: 1
+
+pet: X | id=0x25AD

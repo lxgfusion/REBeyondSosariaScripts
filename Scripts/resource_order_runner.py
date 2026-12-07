@@ -89,7 +89,7 @@ import time
 # line in the journal says which copy is actually loaded - two separate
 # debugging rounds were spent on a bug that was already fixed on disk but not
 # in the Scripts folder.
-SCRIPT_VERSION = "2026-09-13.5"
+SCRIPT_VERSION = "2026-11-13.1"
 
 
 # =============================================================================
@@ -171,9 +171,21 @@ HANDIN_POINT = "RO"
 START_FOLDER = ["RO"]
 START_POINT = "Start Fill"
 
-# Ceiling on laps. Each one is a full circuit of four recalls, so this is the
-# real bound on a run - a lap that fills nothing ends it early anyway.
-MAX_CYCLES = 20
+# Ceiling on laps. Each one is a full circuit of four recalls.
+#
+# 0 = UNLIMITED: run until a full pass over every resource fills nothing, then
+# stop. That is the normal setting - the barren-lap check below is the real
+# terminator, not a lap count. Set a number only to bound a test run.
+MAX_CYCLES = 0
+
+# Barren laps required before calling the run done.
+#
+# The sweep below is derived from MAX_ORDERS_PER_RUN, and once that is in the
+# hundreds it collapses to 1 - so a single unlucky lap would end the run. This
+# is the floor under it, and 2 is what the old 60-order setting worked out to
+# ((81 resources + 59) // 60), so this keeps the stopping behaviour unchanged
+# rather than making it hair-trigger. One extra circuit at the very end.
+MIN_BARREN_LAPS = 2
 
 # Deposit stops, visited in this order after every hand-in. Each is a recall
 # followed by a single-click and one context entry.
@@ -221,8 +233,11 @@ STATIONS = [
 ]
 
 # Where to go when the whole run ends. Empty = stay at Start Fill.
-RETURN_FOLDER = []
-RETURN_POINT = ""
+#
+# Set to the hand-in rune so the run finishes standing at the Resource Gatherer
+# rather than out at the chests.
+RETURN_FOLDER = ["RO"]
+RETURN_POINT = "RO"
 
 # ---------------------------------------------------------------------------
 # RUNECRAFTING STORAGE - emptied once the hand-in is done.
@@ -305,7 +320,22 @@ KEEP_PER_TYPE = 0
 # THIS IS NO LONGER THE ONLY CEILING. Pack space is checked too, and whichever
 # is smaller wins - see PACK_ITEM_LIMIT. Raising this alone will not overfill
 # the pack.
-MAX_ORDERS_PER_RUN = 60
+#
+# 200 as of 2026-10-29. Whether a lap actually reaches it depends on the pack:
+# the effective cap is min(pack room, this), where
+#
+#     pack room = (pack limit from the tooltip) - (items carried) - SAFETY
+#
+# and that room is then divided by the growth each hand-in causes - see
+# HANDIN_EXPANSION. A 500-slot pack carrying 63 items holds 216 deeds through
+# a hand-in, so at 200 THIS is the binder and the pack has room to spare. That
+# is deliberate: every hand-in now asks for a replacement order, so the deeds
+# come back as fast as they go in, and a smaller lap that always refills beats
+# one that runs the pack to its edge.
+#
+# Setting this above pack room is harmless: it just means pack space always
+# wins. It is NOT a reason to shrink it.
+MAX_ORDERS_PER_RUN = 200
 
 # Orders to fill for ONE resource before moving on to the next.
 #
@@ -349,6 +379,27 @@ PACK_ITEM_LIMIT = 375
 # Item slots never used, so a hand-in cannot fail on a pack that is exactly
 # full. Deeds are withdrawn one at a time and each takes one slot.
 PACK_ITEM_SAFETY = 5
+
+# EXTRA pack slots each handed-in deed leaves behind.
+#
+# The pack does not empty as deeds are handed in - it GROWS. Handing one in
+# returns a replacement deed (which merely takes the slot the old one freed,
+# so it is not counted here) PLUS the reward: rough stones and usually an item.
+# Confirmed in game 2026-10-29 - roughly 400 deeds in, roughly 400 items back.
+#
+# So the peak is NOT "carried + deeds withdrawn", it is
+#
+#     carried + deeds + deeds * HANDIN_EXPANSION
+#
+# With a 500-slot pack and 63 carried that is 63 + 2N <= 495, so N <= 216.
+# Withdrawing 400 would overflow somewhere around the 216th hand-in, and the
+# book simply stops handing deeds over - which in game looks like it quietly
+# stopped working for no reason.
+#
+# 1.0 = one extra slot per hand-in. Lower it only with evidence: watch the
+# "hand-in used N slot(s) for M deed(s)" line the run prints and use the real
+# ratio. Raising it is always safe, it just fills fewer per lap.
+HANDIN_EXPANSION = 1.0
 
 # Pages of the filtered list to search per resource before giving up. Each page
 # is 15 rows.
@@ -454,9 +505,34 @@ NEW_ORDER_CONTEXT = ["Talk"]
 # How long to wait for the new deed to land in the pack after answering.
 NEW_ORDER_SETTLE_MS = 1200
 
-# Ceiling per trip, so a menu that answers without ever producing a deed cannot
-# spin. One per hand-in means this only bites if MAX_ORDERS_PER_RUN is raised.
-NEW_ORDER_MAX_PER_TRIP = 60
+# Ceiling on how many replacements one trip may collect.
+#
+# 0 = NO CEILING: ask after every single hand-in. That is the setting you
+# want - the new deed replaces the one just given up, so it costs no net pack
+# slot, and those deeds are what the next lap fills.
+#
+# This was 60, and the comment here said it "only bites if MAX_ORDERS_PER_RUN
+# is raised". It was raised, and it bit: a lap handed in far more than 60 and
+# came home with 60 orders, so each lap returned fewer deeds than it spent and
+# the supply ran down.
+#
+# The spin this used to guard against is now caught by NEW_ORDER_MAX_MISSES,
+# which is the better test anyway: it stops on the NPC refusing, not on a
+# number of successes.
+NEW_ORDER_MAX_PER_TRIP = 0
+
+# Consecutive hand-ins that may earn NO order before the trip stops asking.
+#
+# This is the real spin guard. A menu that answers without ever producing a
+# deed costs a context round trip and NEW_ORDER_SETTLE_MS every time, so
+# asking 200 times for nothing is minutes of nothing. A genuine refusal - the
+# NPC is out, or there is a daily limit - looks exactly like that, and this
+# catches it within three.
+#
+# The counter resets on every order that DOES come back, so an odd miss in the
+# middle of a good trip costs nothing. Hand-ins carry on either way; only the
+# asking stops.
+NEW_ORDER_MAX_MISSES = 3
 
 # Where new orders are parked for the trip home.
 #
@@ -479,6 +555,14 @@ ORDER_BAG_HUE = 0x04F2
 # Only FILLED deeds go. A part-filled one is left alone: handing it in spends
 # it for nothing.
 STARTUP_HANDIN = True
+
+# After that startup hand-in, run the deposit stops the way the end of a lap
+# does, so the rewards it just earned do not sit in the pack for the whole run.
+#
+# They cost deed slots if left, and pack space is what caps orders per lap, so
+# leaving them directly reduces the fill rate. Only runs when the startup
+# hand-in actually cashed something, so a clean start costs no extra travel.
+STARTUP_DEPOSIT = True
 
 # The order list's gump id. A HINT, not a fact - see orders_gump().
 #
@@ -637,27 +721,146 @@ ORDERS_ON_MISMATCH = "first"
 # replacement order like any other hand-in.
 # =============================================================================
 
+# =============================================================================
+# CONFIG - FILL ONLY
+# =============================================================================
+# Say "fill only" and the run stops handing anything in. Orders are filled as
+# usual and the finished deeds go straight back INTO the book, where they sit
+# marked Completed until a later run cashes them - a stock of finished orders
+# built up ready for a tournament, instead of being spent as fast as it is made.
+#
+# NOTHING IS LOST. The deeds are deposited, not thrown away, and an ordinary
+# run pulls them straight back out: pull_completed_orders takes everything the
+# book shows as Completed, which is the same mechanism that clears a backlog.
+#
+# The mode FILLS AND STORES, nothing else. While it is on, the Completed side
+# of the book is left alone entirely - no pull and no filter press - because
+# emptying it only to bank the same deeds again in the same lap is a round trip
+# that ends where it started, and the pull would spend the pack budget that the
+# filling needs. "normal fill" is what cashes the stock in.
+#
+# "normal fill" puts it back. So does restarting the script - Razor keeps a
+# script loaded between runs, and a mode left on from a previous one is exactly
+# the kind of thing nobody thinks to check.
+FILL_ONLY_ENABLED = True
+
+# Matched on the WHOLE spoken line, not as a substring. Both words are ordinary
+# enough that a substring test would fire on half of what is said near a bank.
+FILL_ONLY_PHRASES = ["fill only", "only fill"]
+FILL_NORMAL_PHRASES = ["normal fill", "fill normal", "fill all"]
+
+# Only the character running THIS copy may say it, confirmed on the journal
+# entry's Serial - names are not unique and global chat puts "System" in Name.
+FILL_ONLY_SELF_ONLY = True
+
+# ms spent listening at startup, BEFORE the first hand-in.
+#
+# "fill only" is said at the START of a run, and the startup hand-in is the
+# very first thing that happens - so without a pause there is nothing to say it
+# to, and a run meant to bank its deeds would cash the pack before hearing a
+# word. This is that pause, and it is the only reason it exists.
+#
+# 0 skips the wait, which means the mode can only be set after the startup
+# hand-in has already run.
+FILL_ONLY_LISTEN_MS = 12000
+
+# WHAT THE COMPLETED COLUMN READS FOR AN ORDER THAT IS NOT FINISHED.
+#
+# While "fill only" is on, this is typed into the book's own Completed filter
+# box alongside the resource name, so the list never shows a finished order in
+# the first place.
+#
+# WHY THE BOOK IS ASKED RATHER THAN THE ROWS. The Name filter alone brings
+# back the resource's COMPLETED orders as well, and find_first_order picks by
+# name and amount without ever looking at the Completed cell - so a lap told
+# to fill and store was withdrawing deeds that were already finished, which is
+# the one thing the mode exists to leave alone. Filtering in the script would
+# mean trusting that cell, and that cell is the one Razor's string table drops
+# when it is empty (see string_shift_note). The server has no such problem.
+#
+# Matched the same way COMPLETED_FILTER_TEXT is - a substring, case-insensitive
+# - and "No" is not a substring of "Yes", so the two cannot overlap.
+#
+# Set "" to switch this off and go back to filtering on the name alone.
+FILL_ONLY_UNFINISHED_TEXT = "No"
+
+# =============================================================================
+# CONFIG - FINISHED ORDERS
+# =============================================================================
+# Take the deeds the book already shows as Completed out of it, for the
+# hand-in. Ignored while "fill only" is on, which banks deeds rather than
+# cashing them.
 PULL_COMPLETED = True
 
 # What the Completed column reads for a finished order. Matched by the book's
 # own filter, which is a substring match like the Name one.
 COMPLETED_FILTER_TEXT = "Yes"
 
-# Ceiling per lap. Each pull re-filters from page 1, because withdrawing one
-# changes the list under you - the same reason an order is never chosen from a
-# remembered page.
-# How many finished orders to take PER LAP. The backlog is cleared 15 at a
-# time, not in one trip: each one is carried to the hand-in and earns a
-# replacement there, so a single pull of a hundred would mean a hundred deeds
-# in the pack and a hundred Talk round-trips in one stop.
+# Extra ceiling per lap on finished orders, ON TOP of pack space.
 #
-# The run keeps going as long as a lap hands something in, so a lap that pulls
-# its 15 counts as productive and the next lap takes the next 15 - repeating
-# until no order shows Yes any more.
-COMPLETED_MAX_PULL = 15
+# 0 = no extra ceiling: take finished orders until the pack budget is spent or
+# none show Yes any more. That is the setting you want. Completed orders are
+# ALREADY paid for - the resources are spent and the deed is sitting in the
+# book doing nothing - so clearing them always beats filling a new one.
+#
+# This was 15, which meant a backlog cleared 15 a lap. With thousands of
+# finished orders in the book that is hundreds of laps of travel to collect
+# what was already earned.
+#
+# ONE filter press per sweep, not one per deed. A row press restates the filter
+# in its own box, so the Completed filter survives every withdrawal - and
+# withdrawing a row takes it OFF the list, so the next one rises to the top.
+#
+# Pack space is the ONLY bound: the budget comes from pull_ceiling(), which
+# allows for the growth each hand-in causes. MAX_ORDERS_PER_RUN and
+# MAX_ORDERS_PER_RESOURCE are rules about FILLING and do not apply - a finished
+# order spends nothing, so there is no reason to ration it by type or by lap. A
+# lap that spends its whole pack on finished orders fills nothing new, which is
+# the intent: the next lap takes the next batch, until no order shows Yes.
+COMPLETED_MAX_PULL = 0
 
-# Pages of the filtered result to look through per pull.
+# Pages of the filtered result to look through per pull. A sweep normally never
+# leaves page 1 - the list shrinks from the top as rows come off it - so this
+# only bites on a page whose rows and buttons disagree.
 COMPLETED_MAX_PAGES = 40
+
+# Finished deeds whose OWN tooltip is read as a check on the filter.
+#
+# THE FILTER IS THE AUTHORITY. Every row on a list filtered to Completed = Yes
+# is a finished order, so the pull takes the top row without reading each row's
+# Completed cell first. That cell is parsed out of the gump's strings, and a
+# parse that read it blank made the row read as "not finished" and SKIPPED it -
+# a book full of finished orders handing over nothing and reporting none left.
+#
+# What is still read is the deed itself, because it is the only thing that can
+# prove the filter was honoured: the FIRST deed of every sweep, always, plus
+# one in every N after it. A deed that comes out unfinished means the list is
+# not the list we think it is, and the sweep stops there.
+#
+#     0 = the first deed of each sweep only
+#     1 = every deed, which is what this used to do
+#
+# Nothing is risked by trusting the filter in between: hand_in gives up a deed
+# only if deed_is_complete says so, so an unfinished one taken by mistake rides
+# home, is named in the "NOT handed in" list, and goes back into the book on
+# the next lap's deposit_new_orders.
+COMPLETED_VERIFY_EVERY = 25
+
+# Settle after each press on the order list WHILE finished orders are being
+# pulled. Everything else keeps SETTLE_MS.
+#
+# One deed is three presses deep, not one: apply the Completed filter, press
+# the row button, then wait for the deed to land in the pack. At SETTLE_MS
+# that is 1.8s of pausing per deed before any server latency, and a lap can
+# pull a couple of hundred - so this is the number that decides whether
+# clearing the backlog costs five minutes a lap or fifteen.
+#
+# 500 as of 2026-10-29. Set 0 to fall back to SETTLE_MS.
+#
+# If this is too low the symptom is specific and safe: withdraw() diffs the
+# pack and says "Row button N put nothing in the pack", then the pull stops.
+# It does not press on regardless.
+COMPLETED_PULL_SETTLE_MS = 500
 
 # Row buttons run continuously across pages, 15 to a page:
 #     first row button of page N = ROW_BUTTON_BASE + (N - 1) * ROWS_PER_PAGE
@@ -712,6 +915,12 @@ ROWS_PER_PAGE = 15
 # correct spelling, so both are listed. `item_name` is what to look for in the
 # chest when it differs from the book's spelling.
 #
+# Two book spellings, ONE gem - and resource_of can only name a stack once, so
+# the first of the two took every stack and the second was skipped every lap
+# as "not in the chest census at all". `shares_stock_with` is what fixes that:
+# the entry carrying it finds nothing of its own and draws on the named
+# entry's stacks instead. See all_resource_stacks.
+#
 # `id`/`hue` are for identifying the STACK, and are only filled in where they
 # have been verified. `id: 0` with `"by": "name"` matches the item by its own
 # name instead, which is right for anything that carries its name (Taint, Bone)
@@ -729,7 +938,8 @@ RESOURCES = [
     {"name": "Taint",                      "id": 0, "hue": -1, "by": "name",}, # 160 orders
     {"name": "Darkwood Boards",            "id": 0, "hue": -1, "by": "name",}, # 159 orders
     {"name": "Regular Leather",            "id": 0x1081, "hue": 0x0000},  # 159 orders
-    {"name": "Amethyst",                   "id": 0, "hue": -1, "by": "name",}, # 155 orders
+    # 624 Amethyst, Item Inspector 2026-10-29, hue 0x0000
+    {"name": "Amethyst",                   "id": 0x0F16, "hue": -1,}, # 155 orders
     {"name": "Dark Medusa Scales",         "id": 0, "hue": -1, "by": "name",}, # 154 orders
     {"name": "Bone",                       "id": 0, "hue": -1, "by": "name",}, # 153 orders
     {"name": "Corruption",                 "id": 0, "hue": -1, "by": "name",}, # 152 orders
@@ -747,10 +957,16 @@ RESOURCES = [
     # never match - an ingot stack is called "<amount> ingots" and names no
     # metal - so all 146 of its orders were unfillable.
     {"name": "Mythril Ingots",             "id": 0x1BF2, "hue": 0x0057}, # 146 orders
-    {"name": "Ruby",                       "id": 0, "hue": -1, "by": "name",}, # 145 orders
+    # 281 Ruby, Item Inspector 2026-10-29, hue 0x0000
+    {"name": "Ruby",                       "id": 0x0F13, "hue": -1,}, # 145 orders
     {"name": "Spined Leather",             "id": 0x1081, "hue": [0x08AC, 0x0283]}, # 145 orders
     {"name": "Fertile Dirt",               "id": 0, "hue": -1, "by": "name",}, # 144 orders
-    {"name": "Star Saphhire",              "id": 0, "hue": -1, "by": "name", "item_name": "Star Sapphire",}, # 144 orders
+    # Item Inspector, 2026-10-29: serial 0x41204919, ItemID 0x0F0F, hue
+    # 0x0000, Name "37770 Star Sapphire". Matching by GRAPHIC instead of
+    # by name is what stops the whole pile going invisible whenever the
+    # stack's Name has not arrived yet - the Mythril lesson above, again.
+    # hue -1 because the graphic alone is the gem, which is how gems work.
+    {"name": "Star Saphhire",              "id": 0x0F0F, "hue": -1, "item_name": "Star Sapphire",}, # 144 orders
     {"name": "Valorite Granite",           "id": 0, "hue": -1, "by": "name",}, # 144 orders
     {"name": "White Pearl",                "id": 0x3196, "hue": -1},      # 143 orders
     {"name": "Dread Horn Mane",            "id": 0, "hue": -1, "by": "name",}, # 142 orders
@@ -793,7 +1009,11 @@ RESOURCES = [
     {"name": "Yellow Scales",              "id": 0, "hue": -1, "by": "name",}, # 17 orders
     {"name": "Green Scales",               "id": 0, "hue": -1, "by": "name",}, # 16 orders
     {"name": "Parasitic Plant",            "id": 0, "hue": -1, "by": "name",}, # 16 orders
-    {"name": "Star Sapphire",              "id": 0, "hue": -1, "by": "name",}, # 15 orders
+    # The correctly spelled half of the book's two Star Sapphire order
+    # types. Same gem, so it has no graphic of its own and mirrors the
+    # stacks of the typo entry rather than competing with it.
+    {"name": "Star Sapphire",              "id": 0, "hue": -1, "by": "name",
+     "shares_stock_with": "Star Saphhire",}, # 15 orders
     {"name": "Bark Fragment",              "id": 0x318F, "hue": -1},      # 14 orders
     {"name": "Raw Fish Steak",             "id": 0, "hue": -1, "by": "name",}, # 13 orders
     {"name": "Blue Scales",                "id": 0, "hue": -1, "by": "name",}, # 12 orders
@@ -1475,6 +1695,17 @@ def scan_journal():
                     saw_save = True
                     break
 
+        if FILL_ONLY_ENABLED:
+            # Before the refusal test and on its own: a spoken command is
+            # never a server message, and one that sets the mode is not also
+            # something to parse for a wait time.
+            if spoken_phrase(entry, text, FILL_ONLY_PHRASES):
+                set_fill_only(True)
+                continue
+            if spoken_phrase(entry, text, FILL_NORMAL_PHRASES):
+                set_fill_only(False)
+                continue
+
         if fill_refusal(text):
             _fill_wait["at"] = time.time()
             _fill_wait["text"] = text
@@ -1482,6 +1713,130 @@ def scan_journal():
             log("fill refused: %s" % text[:80], HUE_WARN)
 
     return saw_save
+
+
+# ON when the run is banking deeds instead of handing them in. A list so the
+# readers below can set it without a global declaration in each one, which is
+# the same shape _save_seen_at and _fill_wait use above.
+_fill_only = [False]
+
+# What a spoken line is matched against. The channel and caller are stripped
+# off first so a line said in a chat channel reads the same as one said aloud.
+CHAT_LINE = re.compile(
+    r"^\s*(?:System\s*:\s*)?"
+    r"(?:[<\[](?P<channel>[^>\]]+)[>\]]\s*)?"
+    r"(?:(?P<caller>[^:]{1,40})\s*:\s*)?"
+    r"(?P<said>.*)$")
+
+
+def parse_chat_line(text):
+    """(channel, caller, said) off one journal line. Any part may be None."""
+    if not text:
+        return (None, None, "")
+    found = CHAT_LINE.match(text)
+    if not found:
+        return (None, None, text)
+    said = found.group("said") or ""
+    if not said:
+        return (found.group("channel"), None, text)
+    caller = found.group("caller")
+    return (found.group("channel"),
+            caller.strip() if caller else None,
+            said.strip())
+
+
+def said_by_me(entry, said):
+    """Did the character running THIS copy say it?
+
+    The journal entry's Serial is the speaker's mobile, which is the only
+    reliable answer: names are not unique, and global chat arrives with
+    "System" in the Name field and the real speaker buried in the text. Name
+    matching is kept as a fallback for shards that do not fill Serial in.
+    """
+    try:
+        if int(getattr(entry, "Serial", 0) or 0) == int(Player.Serial):
+            return True
+    except Exception:
+        pass
+    # Type-checked, not just truthy. Player.Name is a string on a live client
+    # but this file is full of shims for builds where an API is not what it
+    # says, and an AttributeError here would take down the journal reader that
+    # every passive trigger in the script hangs off.
+    me = ""
+    try:
+        if isinstance(Player.Name, str):
+            me = Player.Name.strip().lower()
+    except Exception:
+        me = ""
+    if not me:
+        return False
+    spoke = getattr(entry, "Name", "") or ""
+    if isinstance(spoke, str) and spoke.strip().lower() == me:
+        return True
+    _channel, caller, _said = parse_chat_line(
+        getattr(entry, "Text", "") or "")
+    return bool(caller) and me in caller.lower()
+
+
+def spoken_phrase(entry, raw, phrases):
+    """True when the WHOLE spoken line is one of `phrases`.
+
+    Whole-line, never a substring: "fill only" and "fill all" are built from
+    words that turn up constantly in ordinary talk around a bank, and the
+    consequence of a false hit is a run that quietly stops cashing anything.
+    Case and trailing punctuation are ignored, because a phrase a human types
+    varies in both every time.
+    """
+    _channel, _caller, said = parse_chat_line(raw)
+    spoken = (said or raw).strip().strip(".,!?;:'\"").lower()
+    spoken = re.sub(r"\s+", " ", spoken)
+    if spoken not in [p.strip().lower() for p in phrases if p.strip()]:
+        return False
+    if FILL_ONLY_SELF_ONLY and not said_by_me(entry, said):
+        log("heard %r, but not from this character - ignored." % spoken,
+            HUE_INFO)
+        return False
+    return True
+
+
+def fill_only():
+    """Is the run banking deeds rather than handing them in?"""
+    return bool(FILL_ONLY_ENABLED and _fill_only[0])
+
+
+def set_fill_only(on):
+    """Switch the mode, saying so only when it actually changes."""
+    if bool(on) == _fill_only[0]:
+        return False
+    _fill_only[0] = bool(on)
+    if _fill_only[0]:
+        log("FILL ONLY - nothing will be handed in. Finished deeds go back "
+            "into the book and stay there until a normal run cashes them.",
+            HUE_GOOD)
+    else:
+        log("NORMAL FILL - handing in again.", HUE_GOOD)
+    return True
+
+
+def listen_for_fill_only():
+    """Give the start of the run a window to be told "fill only".
+
+    The startup hand-in is the first thing main() does, so a mode set after it
+    is already too late for the deeds in the pack. This is the only pause in
+    the run that exists for a person rather than for the server.
+    """
+    if not FILL_ONLY_ENABLED or not FILL_ONLY_LISTEN_MS:
+        return
+    log("say %r in the next %gs to bank this run's deeds instead of handing "
+        "them in (%r puts it back)."
+        % (FILL_ONLY_PHRASES[0], FILL_ONLY_LISTEN_MS / 1000.0,
+           FILL_NORMAL_PHRASES[0]), HUE_INFO)
+    deadline = time.time() + FILL_ONLY_LISTEN_MS / 1000.0
+    while time.time() < deadline:
+        Misc.Pause(250)
+        scan_journal()
+        if fill_only():
+            return
 
 
 def fill_refusal(text):
@@ -1843,6 +2198,11 @@ def resource_of(item):
         return None
 
     for entry in RESOURCES:
+        # A mirror entry is a second BOOK spelling of something already in
+        # the table. It owns no stack, and letting it match here would make
+        # which of the two spellings wins depend on table order.
+        if entry.get("shares_stock_with"):
+            continue
         if entry.get("by") == "name":
             continue
         if entry["id"] != item_id:
@@ -1858,6 +2218,8 @@ def resource_of(item):
         # must never match by name - see the family import for what that cost.
         if entry.get("by") != "name":
             continue
+        if entry.get("shares_stock_with"):
+            continue        # mirrors own nothing - see the loop above
         # `item_name` is what the ITEM is called when that differs from what
         # the BOOK calls it - the book has "Star Saphhire" where the gem is a
         # Star Sapphire.
@@ -1965,6 +2327,22 @@ def all_resource_stacks(chests):
         if resource is None:
             continue
         out.setdefault(resource, []).append(item)
+
+    # A second BOOK spelling of a resource already counted. The book lists
+    # both "Star Saphhire" (its own typo, 144 orders) and "Star Sapphire" (15)
+    # and they are the same gem, but resource_of can only name a stack once -
+    # so without this the first entry takes every stack and the second is
+    # skipped every lap as "not in the chest census at all".
+    #
+    # They share the SAME stack objects, so a pool shows up under both names.
+    # That is the honest reading of it: there is one pile and either spelling
+    # may spend it. Nothing over-spends on the strength of it - every fill
+    # re-reads the live stacks through only_live() before it moves anything.
+    for entry in RESOURCES:
+        source = entry.get("shares_stock_with")
+        if source and out.get(source):
+            out[entry["name"]] = list(out[source])
+
     for resource in out:
         out[resource].sort(key=lambda s: -int(getattr(s, "Amount", 0) or 0))
     return out
@@ -2598,16 +2976,58 @@ def orders_this_lap():
 
     source = "tooltip" if max_items else "PACK_ITEM_LIMIT fallback"
     limit = max_items or PACK_ITEM_LIMIT
-    if room < MAX_ORDERS_PER_RUN:
-        return room, (
-            "pack %d of %d items used (%s), keeping %d free -> room for %d "
-            "more deed(s). THAT is the cap this lap, under MAX_ORDERS_PER_RUN "
-            "(%d)." % (items, limit, source, PACK_ITEM_SAFETY, room,
-                       MAX_ORDERS_PER_RUN))
+
+    # Room has to cover the deed AND what handing it in leaves behind, or the
+    # pack overflows part-way through the hand-in and the book stops handing
+    # deeds over. See HANDIN_EXPANSION.
+    deeds = int(room / (1.0 + max(0.0, HANDIN_EXPANSION)))
+
+    if deeds < MAX_ORDERS_PER_RUN:
+        return deeds, (
+            "pack %d of %d items used (%s), keeping %d free -> %d slot(s) "
+            "spare. Each hand-in keeps %.2f extra slot(s), so that is room for "
+            "%d deed(s), not %d. THAT is the cap this lap, under "
+            "MAX_ORDERS_PER_RUN (%d)."
+            % (items, limit, source, PACK_ITEM_SAFETY, room, HANDIN_EXPANSION,
+               deeds, room, MAX_ORDERS_PER_RUN))
     return MAX_ORDERS_PER_RUN, (
-        "pack %d of %d items used (%s), room for %d more deed(s) - capped by "
-        "MAX_ORDERS_PER_RUN (%d) instead."
-        % (items, limit, source, room, MAX_ORDERS_PER_RUN))
+        "pack %d of %d items used (%s), %d slot(s) spare -> room for %d "
+        "deed(s) after hand-in growth - capped by MAX_ORDERS_PER_RUN (%d) "
+        "instead." % (items, limit, source, room, deeds, MAX_ORDERS_PER_RUN))
+
+
+def pull_ceiling():
+    """How many finished deeds one trip may take, and why.
+
+    NOT orders_this_lap(), which is min(pack room, MAX_ORDERS_PER_RUN).
+
+    MAX_ORDERS_PER_RUN is a rule about FILLING. A fill spends resources out of
+    the chest and costs a withdraw, a fill and a verify of its own, so a lap is
+    capped to keep the rotation moving across all of RESOURCES. A finished
+    order spends nothing: it is already paid for and sitting in the book
+    earning nothing, so the only thing that may stop the pull is pack space.
+    Capped at MAX_ORDERS_PER_RUN a backlog of thousands needed a lap of travel
+    per 200 of them.
+
+    COMPLETED_MAX_PULL can still put a ceiling on top. 0 means it does not.
+    """
+    room = pack_headroom()
+    if room is None:
+        return MAX_ORDERS_PER_RUN, (
+            "pack space UNKNOWN - the backpack tooltip would not load, so the "
+            "finished-order pull falls back to MAX_ORDERS_PER_RUN (%d). If "
+            "the book stops handing deeds over, the pack is full."
+            % MAX_ORDERS_PER_RUN)
+
+    # Room has to cover the deed AND what handing it in leaves behind, the
+    # same arithmetic orders_this_lap does - a finished order earns a
+    # replacement at the hand-in like any other.
+    deeds = int(room / (1.0 + max(0.0, HANDIN_EXPANSION)))
+    return deeds, (
+        "%d pack slot(s) spare, each hand-in keeping %.2f extra -> room for "
+        "%d finished deed(s) this trip. MAX_ORDERS_PER_RUN (%d) does NOT bound "
+        "finished orders - they are already paid for."
+        % (room, HANDIN_EXPANSION, deeds, MAX_ORDERS_PER_RUN))
 
 
 def pack_serials():
@@ -3190,6 +3610,20 @@ def row_button_note(buttons):
     return note + "."
 
 
+# Set while ONE finished order is being pulled. The pull is three presses
+# deep through press_orders -> orders_action -> withdraw, and threading a
+# settle down all of them would put a parameter on four signatures that only
+# one caller ever sets. Scoped by a finally in pull_one_completed, so a pull
+# that stops early cannot leave the rest of the lap running on the pull's
+# faster settle.
+_pull_settle = [None]
+
+
+def settle_now():
+    """Milliseconds to wait after a press on the order list."""
+    return _pull_settle[0] or SETTLE_MS
+
+
 def press_orders(button, filter_text=None, entry=None, what=""):
     """Press a button on the order list, with the two refusals that matter.
 
@@ -3240,6 +3674,66 @@ def press_orders(button, filter_text=None, entry=None, what=""):
     return orders_action(button, filter_text, entry)
 
 
+def unfinished_filter(ids_map, entry):
+    """(field id, text) that hides finished orders, or None if it does not apply.
+
+    FILL ONLY MEANS FILL. Reported 2026-11-05: told to fill only, the run was
+    still pulling COMPLETED Iron Ingots orders out of the book. The Name filter
+    brings those back along with everything else, and find_first_order chooses
+    on name and amount without ever reading the Completed cell.
+
+    The fix came with its own capture - the book's Completed box set to "No"
+    and its filter button pressed, which came back as button 36 carrying
+    Text ID 0 "Iron Ingots" and Text ID 4 "No", and a list with no finished
+    row on it.
+
+    RESTATED ON EVERY PRESS, which is the whole reason this lives in
+    orders_action rather than beside the one call that applies it. Any press
+    submits every field and a field left out is a filter CLEARED, so a Next
+    Page or a row withdrawal that did not carry this would drop it and the
+    page after would be unfiltered again.
+
+    THREE REFUSALS, each for its own reason:
+
+      * not in fill only - your rule, and a normal run WANTS the finished ones
+        (pull_completed_orders goes looking for them);
+      * no Completed column - a removed column makes completed_field read 0,
+        which is the ITEM box, and writing "No" into that would filter the
+        resource name away and report every resource as having no orders;
+      * the caller is already working the Completed box - that is the finished
+        pull, which filters it to "Yes", and two values for one box is one
+        value too many.
+    """
+    if not fill_only() or not FILL_ONLY_UNFINISHED_TEXT:
+        return None
+    if "Completed" not in ids_map["columns"]:
+        return None
+    field = ids_map["completed_field"]
+    if field == entry:
+        return None
+    return (field, FILL_ONLY_UNFINISHED_TEXT)
+
+
+def filter_button(ids_map, entry=None):
+    """The apply-filter button to press for a filter submit.
+
+    In fill only it is the COMPLETED column's, not the Item column's. Either
+    would do by the rule above - any press submits every field and the server
+    reads them all, which is exactly what keeps the Name filter alive across a
+    Next Page - but this is the one that was CAPTURED working with both boxes
+    set, and on a gump whose ids have already moved twice an evidenced
+    sequence beats a derived one.
+    """
+    if entry is None:
+        entry = ids_map["item_field"]
+    has_completed = "Completed" in ids_map["columns"]
+    if has_completed and entry == ids_map["completed_field"]:
+        return ids_map["completed_filter"]
+    if has_completed and fill_only() and ids_map["completed_filter"]:
+        return ids_map["completed_filter"]
+    return ids_map["item_filter"]
+
+
 def orders_action(button, filter_text=None, entry=None):
     """Press a button on the order list, restating the filter.
 
@@ -3249,7 +3743,9 @@ def orders_action(button, filter_text=None, entry=None):
     `entry` picks WHICH of the five column boxes the text belongs in - the Name
     box by default, or the Completed box when pulling finished orders. Every
     other box is submitted empty, which is what keeps two filters from stacking
-    up by accident.
+    up by accident - except the Completed box while "fill only" is on, which
+    carries "No" so the list never shows a finished order. See
+    unfinished_filter.
     """
     ids_map = orders_ids()
     if entry is None:
@@ -3260,10 +3756,14 @@ def orders_action(button, filter_text=None, entry=None):
         # EVERY column's field, because any apply-filter press overwrites
         # every column's filter from the response - so a field left out of
         # the reply is a filter cleared, and one left in is a filter kept.
-        # Sending all of them, with only `entry` populated, is what stops two
-        # filters stacking up by accident.
+        # Sending all of them, with only the boxes we mean populated, is what
+        # stops two filters stacking up by accident.
         ids = list(ids_map["field_ids"])
-        values = [filter_text if i == entry else "" for i in ids]
+        wanted = {entry: filter_text}
+        also = unfinished_filter(ids_map, entry)
+        if also is not None:
+            wanted[also[0]] = also[1]
+        values = [wanted.get(i, "") for i in ids]
         try:
             Gumps.SendAdvancedAction(orders_gump(), button, [], ids, values)
         except Exception as err:
@@ -3271,7 +3771,7 @@ def orders_action(button, filter_text=None, entry=None):
                 HUE_WARN)
             Gumps.SendAction(orders_gump(), button)
     Gumps.WaitForGump(orders_gump(), GUMP_TIMEOUT_MS)
-    Misc.Pause(SETTLE_MS)
+    Misc.Pause(settle_now())
     return has_gump(orders_gump())
 
 
@@ -3337,9 +3837,8 @@ def rewind_to_first_page(filter_text, entry=None):
     if not open_book():
         return False
     ids = orders_ids()
-    submit = (ids["item_filter"] if entry in (None, ids["item_field"])
-              else ids["completed_filter"])
-    return press_orders(submit, filter_text, entry, what="re-apply the filter")
+    return press_orders(filter_button(ids, entry), filter_text, entry,
+                        what="re-apply the filter")
 
 
 def parse_rows_detailed(strings):
@@ -3388,31 +3887,58 @@ def parse_rows_detailed(strings):
     return rows
 
 
-def pull_one_completed():
-    """Take ONE finished order out of the book. The deed, or None.
+def pull_one_completed(filtered=False, verify=True):
+    """Take ONE finished order out of the book, at the pull's own settle.
 
-    Re-filters from page 1 every time. Withdrawing an order changes the list
-    under you, so a row button is only ever pressed on a page that was just
-    read - the same rule the filler follows.
+    The settle is set here and cleared in the finally, so every press this deed
+    makes runs at COMPLETED_PULL_SETTLE_MS and nothing after it does.
+    """
+    _pull_settle[0] = COMPLETED_PULL_SETTLE_MS
+    try:
+        return take_one_completed(filtered=filtered, verify=verify)
+    finally:
+        _pull_settle[0] = None
 
-    Every withdrawal is CHECKED against the deed itself: the row said the order
-    was finished, and read_deed says whether it really was. If they disagree
-    the parse is wrong and this stops rather than emptying the book.
+
+def take_one_completed(filtered=False, verify=True):
+    """Take the TOP row off the finished list. The deed, or None.
+
+    ONE FILTER PER SWEEP, not one per deed. `filtered` says the Completed box
+    already holds COMPLETED_FILTER_TEXT and the list is already on page 1. A
+    row press restates the filter in its own box - see withdraw - so the filter
+    SURVIVES every withdrawal, and re-applying it per deed was a filter submit
+    and a rewind spent arriving back where the list already was.
+
+    NO ROW IS CHECKED FOR "Completed". The list is filtered to Yes, so every
+    row on it is a finished order: the top one is taken, withdrawing it takes
+    it OFF the list, and the next rises to the top. "Pull until Completed shows
+    no more" is then exactly what the loop does, and the header's own Displayed
+    count - free, off the page already in hand - says when that is.
+
+    That per-row read is also what broke this. parse_rows_detailed takes the
+    Completed cell from the row's last string, and a row whose cell did not
+    come through read as None, which `is not True` skipped - so a book full of
+    finished orders could hand over nothing at all and report none left.
+
+    The DEED is still read when `verify` says so, see COMPLETED_VERIFY_EVERY.
+    It is the only thing that can prove the filter was honoured, and a deed
+    that comes out unfinished stops the sweep rather than emptying the book.
     """
     ids = orders_ids()
-    if not press_orders(ids["completed_filter"], COMPLETED_FILTER_TEXT,
-                        ids["completed_field"],
-                        what="filter for finished orders"):
-        log("The list closed while filtering for finished orders.", HUE_BAD)
-        return None, "stop"
+    if not filtered:
+        if not press_orders(ids["completed_filter"], COMPLETED_FILTER_TEXT,
+                            ids["completed_field"],
+                            what="filter for finished orders"):
+            log("The list closed while filtering for finished orders.", HUE_BAD)
+            return None, "stop"
+        if not rewind_to_first_page(COMPLETED_FILTER_TEXT,
+                                    ids["completed_field"]):
+            return None, "stop"
 
-    header = parse_header(gump_lines(orders_gump()))
-    displayed = header.get("displayed")
-    if displayed == 0:
+    # No round trip: the strings of the page already in hand. THIS is the
+    # "until Completed shows no more" test.
+    if parse_header(gump_lines(orders_gump())).get("displayed") == 0:
         return None, "none"
-
-    if not rewind_to_first_page(COMPLETED_FILTER_TEXT, ids["completed_field"]):
-        return None, "stop"
 
     for page in range(1, COMPLETED_MAX_PAGES + 1):
         strings = gump_lines(orders_gump())
@@ -3424,26 +3950,26 @@ def pull_one_completed():
                 "rather than risk pressing the wrong one. %s"
                 % (page, len(rows), len(buttons), row_button_note(buttons)),
                 HUE_BAD)
-        else:
-            for row, button in zip(rows, buttons):
-                if row.get("completed") is not True:
-                    continue
-                log("taking finished order %s (row button %d)"
-                    % (row["name"], button))
-                deed = withdraw({"button": button, "name": row["name"],
-                                 "amount": row.get("amount") or 0,
-                                 "term": COMPLETED_FILTER_TEXT},
-                                COMPLETED_FILTER_TEXT)
-                if deed is None:
-                    return None, "stop"
-                if not deed_is_complete(deed):
-                    fields, filled, needed = read_deed(deed)
-                    log("That row read as finished but the deed says %s. The "
-                        "Completed column is not being read correctly - "
-                        "stopping before any more are taken. The deed is in "
-                        "your pack." % progress_text(filled, needed), HUE_BAD)
-                    return None, "stop"
-                return deed, "took"
+        elif rows:
+            row, button = rows[0], buttons[0]
+            log("taking finished order %s (row button %d)"
+                % (row["name"], button))
+            deed = withdraw({"button": button, "name": row["name"],
+                             "amount": row.get("amount") or 0,
+                             "term": COMPLETED_FILTER_TEXT},
+                            COMPLETED_FILTER_TEXT,
+                            ids["completed_field"])
+            if deed is None:
+                return None, "stop"
+            if verify and not deed_is_complete(deed):
+                fields, filled, needed = read_deed(deed)
+                log("That row came off a list filtered to %r and the deed says "
+                    "%s. The Completed filter is not being honoured - stopping "
+                    "before any more are taken. The deed is in your pack."
+                    % (COMPLETED_FILTER_TEXT, progress_text(filled, needed)),
+                    HUE_BAD)
+                return None, "stop"
+            return deed, "took"
 
         current, total = page_counter(strings)
         if total is None or current is None or current >= total:
@@ -3457,12 +3983,30 @@ def pull_one_completed():
 def pull_completed_orders():
     """Take every finished order out of the book. The deeds, for the hand-in.
 
+    ONE filter press, then rows off the top until the list has none left. No
+    resource name is ever submitted and no row's Completed cell is read: the
+    book's own Completed filter decides what is on the list, and everything on
+    it comes out, however many of one type that is. MAX_ORDERS_PER_RUN and
+    MAX_ORDERS_PER_RESOURCE are rules about filling and do not apply here - see
+    pull_ceiling.
+
     They are carried to the SAME hand-in the filled deeds go to, so this costs
     no extra trip - and each one earns a replacement order there like any other
     hand-in.
     """
     if not PULL_COMPLETED:
         return []
+
+    # FILL ONLY does not touch the Completed side of the book AT ALL - not the
+    # pull, not even the filter press that reads it. The mode exists to build a
+    # stock of finished deeds, so taking them out and banking them straight
+    # back in the same lap is a round trip that achieves nothing; worse, the
+    # pull is bounded by pack space and finished orders outrank filling, so a
+    # backlog spent the whole lap's budget and nothing new was filled either.
+    if fill_only():
+        log("fill only - the finished orders stay in the book.", HUE_INFO)
+        return []
+
     if not has_gump(orders_gump()) and not open_book():
         log("Could not open the order list - no finished orders pulled.",
             HUE_WARN)
@@ -3470,11 +4014,57 @@ def pull_completed_orders():
 
     unfiltered = parse_header(gump_lines(orders_gump())).get("displayed")
 
+    # Bounded by what the pack can carry to the hand-in and by nothing else.
+    budget, why = pull_ceiling()
+    log(why, HUE_INFO)
+    ceiling = budget if not COMPLETED_MAX_PULL else min(COMPLETED_MAX_PULL,
+                                                        budget)
+    if ceiling < 1:
+        log("no pack room for finished orders this lap.", HUE_WARN)
+        return []
+
     pulled = []
     hit_ceiling = True
-    for _ in range(COMPLETED_MAX_PULL):
-        deed, outcome = pull_one_completed()
+    told_to_bank = False
+    filtered = False            # the Completed filter is on the list already
+    rechecked = False           # a look from page 1 is owed before believing
+                                # an empty list. Restored by every deed, so
+                                # "sweep until no more are listed" means
+                                # exactly that - see the empty branch below.
+    every = max(0, int(COMPLETED_VERIFY_EVERY))
+    for _ in range(ceiling):
+        # The pull was the one long phase that never read the journal, and with
+        # no ceiling it runs for as many deeds as the pack holds - so a "fill
+        # only" said during it went unheard until it was over, which is a lap's
+        # worth of withdrawals the mode was meant to prevent. Once per deed is
+        # the same window the filling allows itself.
+        scan_journal()
+        if fill_only():
+            log("fill only - stopping the pull. The %d already taken go back "
+                "into the book with the rest." % len(pulled), HUE_INFO)
+            hit_ceiling = False
+            told_to_bank = True
+            break
+
+        # A sweep carries its filter on the list itself, so a list that closed
+        # has taken the filter with it. Re-open and re-filter rather than read
+        # whatever comes back.
+        if not has_gump(orders_gump()):
+            if not open_book():
+                log("The order list closed during the pull - the %d already "
+                    "taken ride home." % len(pulled), HUE_WARN)
+                hit_ceiling = False
+                break
+            filtered = False
+
+        # The first deed of every sweep is always read, plus one in every
+        # COMPLETED_VERIFY_EVERY after it. See the setting.
+        verify = (not pulled) or bool(every and len(pulled) % every == 0)
+        deed, outcome = pull_one_completed(filtered=filtered, verify=verify)
         if deed is not None:
+            filtered = True
+            rechecked = False       # the list moved; the next empty read gets
+                                    # its own look from the top
             pulled.append(deed)
             if len(pulled) % 5 == 0:
                 log("  %d finished order(s) so far..." % len(pulled))
@@ -3482,6 +4072,19 @@ def pull_completed_orders():
         if outcome == "stop":
             hit_ceiling = False
             break
+
+        # "none" off a sweep that has already taken deeds. NOT BELIEVED on
+        # its own: a page whose rows and buttons disagreed sends the sweep
+        # FORWARD, so the list may be sitting past page 1 with rows still
+        # behind it. A filter press puts it back at the top, and only an empty
+        # list read from THERE ends the sweep. Every deed restores this, so the
+        # sweep keeps going for as long as the book keeps listing one - it is
+        # the pack, and nothing else, that stops it.
+        if filtered and not rechecked:
+            rechecked = True
+            filtered = False
+            continue
+
         hit_ceiling = False
         # "none" - but on the FIRST pass check the filter actually did
         # something, rather than believing an empty result from a filter the
@@ -3500,14 +4103,17 @@ def pull_completed_orders():
                        unfiltered, after, COMPLETED_FILTER_TEXT), HUE_WARN)
         break
 
-    if hit_ceiling:
-        log("took this lap's %d finished order(s) - more are still showing "
-            "%r, and the next lap takes the next batch."
-            % (COMPLETED_MAX_PULL, COMPLETED_FILTER_TEXT), HUE_GOOD)
+    if told_to_bank:
+        pass                            # already said, and nothing below fits
+    elif hit_ceiling:
+        log("took %d finished order(s) - the pack is the limit, and MORE are "
+            "still showing %r. Nothing new is filled this lap; the next one "
+            "takes the next batch."
+            % (len(pulled), COMPLETED_FILTER_TEXT), HUE_GOOD)
     elif pulled:
         log("%d finished order(s) taken - none left showing %r."
             % (len(pulled), COMPLETED_FILTER_TEXT), HUE_GOOD)
-    if pulled:
+    if pulled and not told_to_bank:
         log("they go to the hand-in with the rest.")
     return pulled
 
@@ -3612,10 +4218,20 @@ def find_first_order(resource, budget, refilter=True):
     exact = re.compile(r"^%ss?$" % re.escape(anchor.rstrip("s")), re.I)
 
     if refilter:
-        if not press_orders(orders_ids()["item_filter"], term,
+        # In fill only this is the COMPLETED column's filter button and the
+        # submit carries "No" in its box as well as the name in the Item box -
+        # the captured sequence. See unfinished_filter and filter_button.
+        ids = orders_ids()
+        submit = filter_button(ids)
+        if not press_orders(submit, term,
                             what="filter by name"):
             log("The list closed while filtering for %r." % term, HUE_BAD)
             return None
+        if fill_only() and submit == ids["completed_filter"]:
+            say_once("unfinished-filter",
+                     "fill only: finished orders are filtered out of the "
+                     "list by the book itself (Completed = %r)."
+                     % FILL_ONLY_UNFINISHED_TEXT, HUE_INFO)
 
     # THE FILTER LEAVES THE LIST ON WHATEVER PAGE IT WAS ALREADY SHOWING, so
     # without this the scan starts wherever the previous resource stopped and
@@ -3763,21 +4379,28 @@ def find_first_order(resource, budget, refilter=True):
     return None
 
 
-def withdraw(order, filter_text):
+def withdraw(order, filter_text, entry=None):
     """Press an order's row button and return the deed that appeared.
 
     The row button is the only candidate for "take this order" and nothing in
     the gump proves it, so the pack is diffed rather than assumed.
+
+    `entry` is the column box the filter belongs in, because the row press
+    restates it like every other press does. It defaulted to the Name box,
+    which is right for the filler and wrong for the finished-order pull: that
+    pull filters on the Completed column, so every withdrawal submitted "Yes"
+    as a NAME filter and threw the Completed filter away. The pull then had to
+    re-apply it, which is a whole extra round trip per deed.
     """
     before = pack_serials()
-    if not orders_action(order["button"], filter_text):
+    if not orders_action(order["button"], filter_text, entry):
         log("The list closed when row button %d was pressed." % order["button"],
             HUE_WARN)
 
     backpack = Player.Backpack
     if backpack is not None:
         Items.WaitForContents(backpack, CONTENTS_TIMEOUT_MS)
-    Misc.Pause(SETTLE_MS)
+    Misc.Pause(settle_now())
 
     new = [s for s in pack_serials() if s not in before]
     for serial in new:
@@ -4087,6 +4710,11 @@ def fill_deed(deed, chests, resource):
             log("The deed left the pack before it could be filled.", HUE_WARN)
             return False
 
+        # DRAINED FIRST. Journal.Clear() wipes the buffer outright, and
+        # this runs once per deed - so a "fill only" said while the filling
+        # is in progress would be erased before any reader saw it. Scanning
+        # here leaves at most one deed's worth of window.
+        scan_journal()
         Journal.Clear()
         before = filled
 
@@ -4700,6 +5328,123 @@ def bag_deeds(bag, reopen=False):
             if is_order_deed(i)]
 
 
+def store_filled_orders(deeds):
+    """Put FINISHED deeds back into the book instead of handing them in.
+
+    The book takes a completed deed the same way it takes a fresh one - the
+    "Fill from backpack" button does not care which - and it then shows up
+    under Completed, which is exactly where pull_completed_orders finds it
+    again when a normal run comes to cash it.
+
+    Verified by counting, not assumed, for the same two reasons
+    deposit_new_orders counts: the button is rate-limited and a refused press
+    is silent, and the bag's contents arrive late enough that a snapshot lies.
+    """
+    if not deeds:
+        return 0
+
+    rule("banking %d finished order(s) in the book" % len(deeds))
+
+    book = find_world_item(BOOK_SERIAL, BOOK_ID, BOOK_HUE, "book")
+    if book is None:
+        log("Resource Order Book not found - the finished deeds stay in your "
+            "pack. Nothing is lost; they go in next lap.", HUE_WARN)
+        return 0
+
+    def still_held():
+        """Finished deeds not yet in the book, bag and pack together."""
+        in_bag = [d for d in bag_deeds(find_order_bag(), reopen=True)
+                  if deed_is_complete(d)]
+        return len(in_bag) + len([d for d in pack_deeds()
+                                  if deed_is_complete(d)])
+
+    before = still_held()
+    if not before:
+        log("none of them are in the pack any more - nothing to bank.",
+            HUE_WARN)
+        return 0
+
+    left = before
+    attempts = 0
+    while attempts < max(1, FILL_RETRIES):
+        attempts += 1
+        refused_before = _fill_wait["at"]
+
+        if not press_book_fill(book):
+            break
+        now_left = still_held()
+        if now_left < left:
+            log("  %d banked on press %d" % (left - now_left, attempts))
+        left = now_left
+        if not left:
+            break
+
+        if _fill_wait["at"] > refused_before:
+            owed = max(0.0, _fill_wait["seconds"])
+            wait_s = owed + FILL_EXTRA_PAUSE_MS / 1000.0
+            log("  refused - the server wants %gs. Waiting %.1fs and pressing "
+                "again (attempt %d of %d)."
+                % (owed, wait_s, attempts + 1, max(1, FILL_RETRIES)), HUE_WARN)
+            deadline = time.time() + wait_s
+            while time.time() < deadline:
+                Misc.Pause(250)
+                scan_journal()
+            continue
+
+        in_bag = [d for d in bag_deeds(find_order_bag(), reopen=True)
+                  if deed_is_complete(d)]
+        if in_bag:
+            log("%d finished order(s) are still in the bag - 'Fill from "
+                "backpack' does not reach inside it. Tipping them out and "
+                "pressing again." % len(in_bag), HUE_WARN)
+            backpack = Player.Backpack
+            for deed in in_bag:
+                Items.Move(deed, backpack, -1)
+                Misc.Pause(MOVE_PAUSE_MS)
+
+    banked = before - left
+    if banked > 0:
+        log("%d finished order(s) banked in the book - they stay there until a "
+            "normal run cashes them." % banked, HUE_GOOD)
+    if left:
+        # Worth saying plainly: this is the one way the mode can surprise you.
+        log("%d finished order(s) would NOT go into the book and are still in "
+            "your pack. They are not lost - a normal run hands them in, and "
+            "the next lap tries again." % left, HUE_WARN)
+    Gumps.CloseGump(BOOK_GUMP)
+    return banked
+
+
+def press_book_fill(book_item):
+    """Open the book and press "Fill from backpack". True if it was pressed.
+
+    Shared by the two things that put deeds into the book, so a change to the
+    rate limit or the window handling cannot apply to one and not the other.
+    """
+    # WaitForGump returns True for a gump that is already open, so any
+    # leftover window has to go before this one is asked for.
+    Gumps.CloseGump(BOOK_GUMP)
+    Gumps.CloseGump(orders_gump())
+    Misc.Pause(SETTLE_MS)
+    Items.UseItem(book_item)
+    Gumps.WaitForGump(BOOK_GUMP, GUMP_TIMEOUT_MS)
+    Misc.Pause(SETTLE_MS)
+    if not has_gump(BOOK_GUMP):
+        log("The book's window never opened.", HUE_BAD)
+        return False
+
+    # THE RATE LIMIT. "Fill from backpack" is one of the two entries the shard
+    # throttles, and a refused press is not an error - the button takes the
+    # click, the window behaves, and the deeds simply stay where they are.
+    fill_gate(BOOK_FILL_TIMER, "order book")
+    since = time.time()
+    Gumps.SendAction(BOOK_GUMP, BOOK_FILL_BUTTON)
+    note_fill(BOOK_FILL_TIMER)
+    Misc.Pause(SETTLE_MS)
+    report_fill_reply("the book", since)
+    return True
+
+
 def deposit_new_orders():
     """Open the book at the start and press "Fill from backpack".
 
@@ -4752,31 +5497,6 @@ def deposit_new_orders():
         return (len(bag_deeds(find_order_bag(), reopen=True))
                 + len([d for d in pack_deeds() if not deed_is_complete(d)]))
 
-    def press_fill(book_item):
-        # WaitForGump returns True for a gump that is already open, so any
-        # leftover window has to go before this one is asked for.
-        Gumps.CloseGump(BOOK_GUMP)
-        Gumps.CloseGump(orders_gump())
-        Misc.Pause(SETTLE_MS)
-        Items.UseItem(book_item)
-        Gumps.WaitForGump(BOOK_GUMP, GUMP_TIMEOUT_MS)
-        Misc.Pause(SETTLE_MS)
-        if not has_gump(BOOK_GUMP):
-            log("The book's window never opened.", HUE_BAD)
-            return False
-
-        # THE RATE LIMIT. "Fill from backpack" is one of the two entries the
-        # shard now throttles, and a refused press is not an error - the button
-        # takes the click, the window behaves, and the deeds simply stay where
-        # they are.
-        fill_gate(BOOK_FILL_TIMER, "order book")
-        since = time.time()
-        Gumps.SendAction(BOOK_GUMP, BOOK_FILL_BUTTON)
-        note_fill(BOOK_FILL_TIMER)
-        Misc.Pause(SETTLE_MS)
-        report_fill_reply("the book", since)
-        return True
-
     # PRESS, THEN CHECK, THEN PRESS AGAIN. Verifying by RESULT is what makes
     # the cooldown numbers safe to be wrong about: if the gate lets a press
     # through too early the server refuses it, nothing moves, and this notices
@@ -4791,7 +5511,7 @@ def deposit_new_orders():
         # from the stale one still sitting in _fill_wait.
         refused_before = _fill_wait["at"]
 
-        if not press_fill(book):
+        if not press_book_fill(book):
             break
         now_left = still_held()
         if now_left < left:
@@ -4962,14 +5682,36 @@ def startup_handin():
     handed = hand_in(ready)
     log("startup hand-in: %d of %d cashed" % (handed, len(ready)),
         HUE_GOOD if handed == len(ready) else HUE_WARN)
+
+    # Empty the rewards it just earned, exactly as the end of a lap does.
+    #
+    # Without this the startup hand-in paid out into the pack and the items
+    # stayed there for the whole run, permanently costing deed slots - and pack
+    # space is what caps orders per lap, so it came straight off the fill rate.
+    if handed and STARTUP_DEPOSIT:
+        rule("startup: emptying the rewards before lap 1")
+        refill_runecraft()
+        for station in STATIONS:
+            visit_station(station)
+    elif handed:
+        log("STARTUP_DEPOSIT is off - those rewards stay in the pack and cost "
+            "deed slots every lap.", HUE_WARN)
+
     return handed
 
 
-def collect_replacement(npc, order_bag, collected):
+def collect_replacement(npc, order_bag, tally):
     """Take the free order a hand-in just unlocked, and park it in the bag.
 
-    `collected` is a one-element list used as a counter, so the cap is shared
-    across the main pass and the sweep that follows it.
+    Asked after EVERY hand-in. The replacement takes the slot the deed just
+    handed over freed, so it costs nothing in pack space, and those deeds are
+    what the next lap fills - a lap that hands in more than it collects runs
+    the supply down.
+
+    `tally` is a dict shared across the main pass and the sweep that follows
+    it: "taken" is how many came back, "misses" how many hand-ins IN A ROW came
+    back with nothing. Shared because the sweep's hand-ins earn replacements
+    the same way the main pass's do.
 
     Module level rather than nested inside hand_in: a closure reads its
     enclosing scope, and the guard test in this suite - written after an
@@ -4978,17 +5720,25 @@ def collect_replacement(npc, order_bag, collected):
     """
     if not NEW_ORDER_ENABLED:
         return False
-    if collected[0] >= NEW_ORDER_MAX_PER_TRIP:
+    if NEW_ORDER_MAX_PER_TRIP and tally["taken"] >= NEW_ORDER_MAX_PER_TRIP:
         log("  NEW_ORDER_MAX_PER_TRIP (%d) reached - not asking again."
             % NEW_ORDER_MAX_PER_TRIP, HUE_WARN)
+        return False
+    if NEW_ORDER_MAX_MISSES and tally["misses"] >= NEW_ORDER_MAX_MISSES:
         return False
 
     new_deed = request_new_order(npc)
     if new_deed is None:
+        tally["misses"] += 1
         log("  no new order came back from that one.", HUE_WARN)
+        if NEW_ORDER_MAX_MISSES and tally["misses"] >= NEW_ORDER_MAX_MISSES:
+            log("  %d hand-in(s) in a row earned no order - not asking again "
+                "this trip. The deeds are still handed in."
+                % tally["misses"], HUE_WARN)
         return False
 
-    collected[0] += 1
+    tally["taken"] += 1
+    tally["misses"] = 0
     fields, _filled, needed = read_deed(new_deed)
     log("  collected a new order: %s x%s"
         % (fields.get("resource", "?"), needed if needed else "?"), HUE_GOOD)
@@ -5016,7 +5766,10 @@ def hand_in(deeds):
 
     handed = 0
     given = set()
-    collected = [0]
+    tally = {"taken": 0, "misses": 0}
+    # Pack size before any deed changes hands, so the growth the hand-in causes
+    # can be measured against HANDIN_EXPANSION rather than assumed.
+    pack_before = pack_item_count()[0]
     order_bag = find_order_bag() if NEW_ORDER_ENABLED else None
     if NEW_ORDER_ENABLED and order_bag is None:
         log("Order bag not found (serial 0x%X, id 0x%04X) - new orders will "
@@ -5029,7 +5782,7 @@ def hand_in(deeds):
             given.add(int(deed.Serial))
             # Straight away, while the cooldown this hand-in just cleared is
             # the thing being spent.
-            collect_replacement(npc, order_bag, collected)
+            collect_replacement(npc, order_bag, tally)
 
     # SWEEP. Deeds do get missed - a stale pack snapshot, a refused drag - so
     # the pack is re-read and any FULFILLED deed still in it is handed in too.
@@ -5048,15 +5801,17 @@ def hand_in(deeds):
                 handed += 1
                 given.add(int(deed.Serial))
                 progress = True
-                collect_replacement(npc, order_bag, collected)
+                collect_replacement(npc, order_bag, tally)
         if not progress:
             log("none of them would go across - leaving them alone.", HUE_WARN)
             break
 
     if NEW_ORDER_ENABLED:
+        # Short of the hand-in count means the supply is running down: those
+        # deeds are what the next lap fills.
         log("%d new order(s) collected against %d hand-in(s)"
-            % (collected[0], handed),
-            HUE_GOOD if collected[0] else HUE_WARN)
+            % (tally["taken"], handed),
+            HUE_GOOD if tally["taken"] >= handed else HUE_WARN)
 
     # Anything unfilled stays, and is named so it is not a mystery later.
     # A new order that would not go into the bag shows up here, which is
@@ -5069,6 +5824,17 @@ def hand_in(deeds):
             fields, filled, needed = read_deed(deed)
             log("  0x%X %s %s" % (deed.Serial, fields.get("resource", "?"),
                                   progress_text(filled, needed)), HUE_WARN)
+
+    # What the hand-in actually cost in pack slots. HANDIN_EXPANSION is set
+    # from this - if the measured ratio is reliably lower, lower the setting and
+    # more deeds fit per lap; if it is higher, the cap is too generous and a
+    # long lap risks overflowing mid-hand-in.
+    if handed:
+        grew = pack_item_count()[0] - pack_before
+        log("hand-in used %+d slot(s) for %d deed(s) = %.2f per deed "
+            "(HANDIN_EXPANSION is %.2f)"
+            % (grew, handed, grew / float(handed), HANDIN_EXPANSION),
+            HUE_WARN if grew / float(handed) > HANDIN_EXPANSION else HUE_INFO)
     return handed
 
 
@@ -5241,7 +6007,9 @@ def validate():
         if station.get("enabled", True):
             circuit.append(station.get("point", "?"))
     circuit.append(START_POINT or "(here)")
-    log("circuit: %s, up to %d lap(s)" % (" > ".join(circuit), MAX_CYCLES))
+    log("circuit: %s, %s" % (" > ".join(circuit),
+                             "unlimited laps - runs until nothing is fillable"
+                             if not MAX_CYCLES else "up to %d lap(s)" % MAX_CYCLES))
     if TRASH_ENABLED:
         log("binning at the start of each lap: %s"
             % ", ".join("0x%04X" % i for i in TRASH_ITEM_IDS))
@@ -5543,7 +6311,7 @@ def run_lap(lap, offset=0):
     Returns (handed, stop, next_offset). `handed` of 0 with stop False means
     there was nothing left to fill.
     """
-    rule("lap %d of %d" % (lap, MAX_CYCLES))
+    rule("lap %d%s" % (lap, "" if not MAX_CYCLES else " of %d" % MAX_CYCLES))
 
     # Start every lap on a clean screen and on the far side of any save. Not
     # left to travel_to's checkpoint: that one is skipped when START_POINT is
@@ -5585,9 +6353,21 @@ def run_lap(lap, offset=0):
 
     # Finished orders sitting in the book, taken out BEFORE the filling so
     # they ride to the same hand-in rather than earning a trip of their own.
+    # Returns nothing at all in fill-only: see the gate at the top of it.
     pulled = pull_completed_orders()
 
-    completed, stop, next_offset = fill_orders(chests, offset)
+    # Finished orders come first, always: they are already paid for, so a deed
+    # sitting in the book marked Yes is earned income doing nothing. Only once
+    # the pack has no more room for them does this lap fill anything new - and
+    # if the backlog is bigger than one pack, the next lap takes the next batch
+    # and nothing new is filled until it is clear.
+    room_left = orders_this_lap()[0]
+    if pulled and room_left < 1:
+        log("pack full of finished orders - filling nothing new this lap.",
+            HUE_GOOD)
+        completed, stop, next_offset = [], False, offset
+    else:
+        completed, stop, next_offset = fill_orders(chests, offset)
 
     # NOTHING FILLED - the moment the chests stop being spent out of. They are
     # as fragmented as they are going to get, both windows are still open, and
@@ -5609,10 +6389,20 @@ def run_lap(lap, offset=0):
     if stop:
         return 0, True, next_offset
 
-    rule("%d order(s) to hand in (%d filled, %d taken finished from the "
-         "book)" % (len(completed), len(completed) - len(pulled), len(pulled)))
+    rule("%d order(s) to %s (%d filled, %d taken finished from the book)"
+         % (len(completed), "bank in the book" if fill_only() else "hand in",
+            len(completed) - len(pulled), len(pulled)))
     if not completed:
         return 0, False, next_offset    # nothing filled - may end the run
+
+    if fill_only():
+        # No hand-in, so no reward to carry and no deposit stop to make - the
+        # deeds go into the book and the lap is over. The count is returned as
+        # if they had been handed in, because what it feeds is the barren-lap
+        # check, and "this lap finished some orders" is true either way.
+        banked = store_filled_orders(completed)
+        refill_runecraft()
+        return banked, False, next_offset
 
     handed = hand_in(completed)
     log("%d of %d handed in" % (handed, len(completed)),
@@ -5640,10 +6430,26 @@ def main():
         log("world-save pause on: %ds from the warning"
             % (WORLD_SAVE_PAUSE_MS / 1000))
 
+    # Razor keeps a script loaded between runs, so a mode left on from the
+    # last one would still be on with nobody aware of it.
+    _fill_only[0] = False
+
+    # The window to say "fill only" BEFORE the startup hand-in cashes whatever
+    # is in the pack - which is the whole reason it is here and not later.
+    listen_for_fill_only()
+
     # Before anything else: cash whatever a previous run left behind, and take
     # the replacement orders they earn. Lap 1 deposits those into the book on
     # arrival at Start Fill, so they are fillable straight away.
-    total = startup_handin()
+    #
+    # Skipped outright in fill-only: those deeds are exactly the stock the mode
+    # exists to build, and handing them in is the one thing it must not do.
+    total = 0
+    if fill_only():
+        log("fill only - leaving whatever is in the pack for the book.",
+            HUE_INFO)
+    else:
+        total = startup_handin()
 
     started = time.time()
     laps = 0
@@ -5651,9 +6457,18 @@ def main():
     barren = 0
     resources = max(1, len(worked_resources()))
     # Laps needed to walk the whole table once at MAX_ORDERS_PER_RUN a lap.
-    sweep = max(1, (resources + MAX_ORDERS_PER_RUN - 1) // MAX_ORDERS_PER_RUN)
+    sweep = max(MIN_BARREN_LAPS,
+                (resources + MAX_ORDERS_PER_RUN - 1) // MAX_ORDERS_PER_RUN)
 
-    for lap in range(1, MAX_CYCLES + 1):
+    lap = 0
+    while True:
+        lap += 1
+        # MAX_CYCLES = 0 means unlimited; the barren-lap check below ends the
+        # run instead.
+        if MAX_CYCLES and lap > MAX_CYCLES:
+            log("reached MAX_CYCLES (%d)." % MAX_CYCLES, HUE_WARN)
+            break
+
         laps = lap
         handed, stop, offset = run_lap(lap, offset)
         total += handed
@@ -5675,8 +6490,6 @@ def main():
             log("a full pass over every resource filled nothing - done.",
                 HUE_GOOD)
             break
-    else:
-        log("reached MAX_CYCLES (%d)." % MAX_CYCLES, HUE_WARN)
 
     rule("%d order(s) handed in over %d lap(s) in %.1f min"
          % (total, laps, (time.time() - started) / 60.0))

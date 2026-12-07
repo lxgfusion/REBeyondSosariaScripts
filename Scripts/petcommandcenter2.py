@@ -9,9 +9,18 @@ Say another and the pets around you are shrunk back into your pack.
 
     #########################################################################
     ##  NEW HERE? SET  SETUP_MODE = True  BELOW AND RUN THE SCRIPT ONCE.   ##
-    ##  It asks you to click each of your pet statues and your shrink      ##
-    ##  tool, then prints a finished config block for you to paste in.     ##
-    ##  You never have to read an item ID out of the inspector by hand.    ##
+    ##                                                                    ##
+    ##  It looks in your backpack and LISTS what looks like a pet, so you  ##
+    ##  can see your own pets before clicking anything. Then either click  ##
+    ##  the ones you want or press ESC to take the lot, click your shrink  ##
+    ##  tool, and it writes them to a file beside this script:             ##
+    ##                                                                    ##
+    ##      petcommandcenter2.pets.txt                                    ##
+    ##                                                                    ##
+    ##  THERE IS NOTHING TO PASTE. The only thing left to do by hand is    ##
+    ##  set SETUP_MODE back to False. It checks its own work first, by     ##
+    ##  searching your pack with the list it just built and telling you,   ##
+    ##  entry by entry, whether it finds anything.                         ##
     #########################################################################
 
 Everything you need to change is in the CONFIG block below, ordered by how
@@ -35,13 +44,26 @@ Notes
 * Shrinking is done with a proper target cursor handshake. A leaked cursor
   silently eats the next target, which is why the tool is re-found and the
   cursor cleared before every single shrink.
+* DYEING A PET DYES ITS STATUE, and a statue is found by its ItemID, not its
+  colour. A hue written down in the config or the pet file is treated as a
+  HINT - it can narrow a choice between two items that share an ItemID, but it
+  can never hide one. This is why: the hue used to be passed to Razor as a
+  search term, so the first time somebody re-dyed their animals every statue
+  they owned was reported "not in your pack" while sitting right there in it.
+  Set HUE_MUST_MATCH = True for the old strict behaviour.
+* Your pets live in petcommandcenter2.pets.txt next to this script, written by
+  SETUP_MODE and readable by you. It wins over the PET_STATUES list below
+  whenever it is there. A bad line in it is reported by line number and
+  skipped; if the whole file is unreadable the list in here still runs. The
+  script never rewrites itself - Razor has it compiled and in memory, and a
+  half-finished self-edit would leave no working copy of anything.
 """
 
 import math
 import re
 
 
-SCRIPT_VERSION = "2.0.0"
+SCRIPT_VERSION = "2.1.0"
 
 
 # #############################################################################
@@ -82,8 +104,26 @@ ONLY_MY_OWN_SPEECH = True
 
 
 # =============================================================================
-# 3. YOUR PET STATUES  -  the list SETUP_MODE writes for you.
+# 3. YOUR PET STATUES
 # =============================================================================
+#
+# YOU PROBABLY DO NOT NEED TO EDIT THIS LIST. Run SETUP_MODE once and it
+# writes your pets to a file that sits next to this script:
+#
+#     petcommandcenter2.pets.txt
+#
+# That file wins over the list below whenever it exists, so setting your pets
+# up never means editing this script at all. Delete the file to come back to
+# the list below. Open it in Notepad to rename, reorder or park a pet - it
+# explains its own format at the top.
+#
+# Set PET_FILE to "" if you would rather keep everything in this file.
+
+PET_FILE = "petcommandcenter2.pets.txt"
+
+# ---------------------------------------------------------------------------
+# The fallback list, used when there is no pet file.
+# ---------------------------------------------------------------------------
 #
 #   label     Anything you like. It is what shows in the log, so make it
 #             recognisable - it is what you see when a pet is missing.
@@ -129,6 +169,24 @@ PET_STATUES = [
     # Every shrunken pet in the pack, however many there are.
     {"enabled": True, "label": "Shrunken pets", "id": 0x2107},
 ]
+
+# ---------------------------------------------------------------------------
+# IF YOU RE-DYE A PET, ITS STATUE CHANGES COLOUR TOO
+# ---------------------------------------------------------------------------
+# Leave this False. With it False a "hue" above is a HINT, not a requirement:
+# the ItemID finds your statue, and the hue is only used to choose between two
+# items that share an ID. If nothing in your pack carries the hue you wrote
+# down, the script tells you the hue it found and uses the statue anyway.
+#
+# THIS IS WHY: re-hueing a pet re-hues its statue. With the hue treated as a
+# requirement, every statue you had dyed went missing at once - reported "not
+# in your pack" while sitting right there in it - and the only clue was that
+# the script had been fine the day before.
+#
+# True restores the strict behaviour: a hue that does not match is a miss.
+# You want that only if you carry two items of the same ID that must never be
+# confused AND you are sure you will never dye either of them.
+HUE_MUST_MATCH = False
 
 
 # =============================================================================
@@ -212,11 +270,18 @@ HUE_WARN = 0x0035
 HUE_BAD = 0x0021
 HUE_STEP = 0x0480
 
-SETUP_DUMP_PATH = os.path.join(os.environ.get("TEMP", "."),
-                               "petcommandcenter_setup.txt")
+# ItemIDs already reported as having drifted away from their configured hue,
+# so the warning is said once a run rather than once a lookup.
+_hue_drift = {}
 
 _journal_cursor = 0.0
+
+# What SETUP_MODE printed, what it chose, and the tool it was given. Kept so
+# the paste-it-by-hand fallback has something to print and so the tests can
+# assert on the real thing rather than on a copy of its logic.
 _setup_lines = []
+_setup_pets = []
+_setup_tool = []
 
 
 # =============================================================================
@@ -255,11 +320,17 @@ def say(text):
 # CONFIG VALIDATION - a bad entry is named and skipped LOUDLY, never silently.
 # =============================================================================
 
-def valid_statues():
-    """The usable PET_STATUES entries. Anything wrong is reported by name."""
+def valid_statues(entries=None):
+    """The usable entries. Anything wrong is reported by name.
+
+    Takes the list as an argument so the same validation runs over the pet
+    file, over section 3, and over what SETUP_MODE is about to write - one
+    validator, three callers, no second opinion to drift out of step.
+    """
     out = []
     seen = {}
-    for index, entry in enumerate(PET_STATUES):
+    for index, entry in enumerate(PET_STATUES if entries is None
+                                  else entries):
         where = entry.get("label") or "entry %d" % (index + 1)
 
         if not entry.get("enabled", True):
@@ -295,13 +366,41 @@ def valid_statues():
             continue
         seen[key] = where
 
+        # TOLD APART BY COLOUR ALONE IS A TRAP, because dyeing the pet changes
+        # it. This is the only shape of config the hue fix cannot rescue on
+        # its own: if both hues drift, both entries widen to the same items
+        # and the first one claims them all. The pet's name survives a dye
+        # tub, so say so while the config is being read rather than after a
+        # pet fails to come out.
+        if hue is not None and not name:
+            for other in out:
+                if other["id"] == item_id and not other["name"] \
+                        and other["hue"] != hue:
+                    log("%s and %s are told apart by hue alone, which dyeing "
+                        "the pet changes." % (other["label"], where),
+                        HUE_WARN)
+                    log("   Give each one a \"name\" from its tooltip - that "
+                        "cannot be dyed.", HUE_INFO)
+                    break
+
         out.append({"label": where, "id": item_id, "hue": hue,
                     "name": name, "count": count})
     return out
 
 
 def describe_hue(hue):
-    return "any hue" if hue is None else "hue 0x%04X" % hue
+    """How a configured hue is described in the log.
+
+    A BARE "hue 0x0AB0" READS AS A REQUIREMENT, which it is not unless
+    HUE_MUST_MATCH is on. Saying so here is the difference between a player
+    seeing "id 0x25AD, hue 0x0AB0" after their statue was re-dyed and thinking
+    the config is still correct, and seeing that the hue is advisory.
+    """
+    if hue is None:
+        return "any hue"
+    if HUE_MUST_MATCH:
+        return "hue 0x%04X (required)" % hue
+    return "hue 0x%04X (a hint)" % hue
 
 
 def describe_entry(entry):
@@ -313,6 +412,307 @@ def describe_entry(entry):
     return ", ".join(bits)
 
 
+# =============================================================================
+# THE PET FILE
+#
+# A text file beside the script holding the player's pets, so SETUP_MODE never
+# has to ask anybody to paste Python into section 3 - and so this script is
+# never rewritten while Razor has it loaded.
+#
+# Hand-editable on purpose. Every parse problem is reported BY LINE NUMBER and
+# that line alone is skipped: one bad line must not cost somebody their whole
+# list of pets, and a file that silently loses a pet is worse than one that
+# refuses to load.
+# =============================================================================
+
+PET_FILE_HEADER = """\
+# Pet Command Center %s - your pets.
+#
+# WRITTEN BY SETUP_MODE. Safe to edit by hand, and safe to delete: with this
+# file gone the script falls back to the PET_STATUES list inside itself.
+#
+# One pet per line. Only the id is required:
+#
+#     pet: whatever you want to call it | id=0x25AD
+#
+# Optional extras, in any order, separated by | :
+#
+#     hue=0x0AB0    Only needed to tell apart two items with the SAME id.
+#                   Leave it off. Dyeing a pet changes its statue's hue, and
+#                   a hue written down here is treated as a hint, not a rule.
+#     name=Fluffy   Only release items whose tooltip contains this text. This
+#                   is how you pick out one shrunken pet from ten, since they
+#                   all share id 0x2107.
+#     count=1       Release at most this many. Default: every one that matches.
+#
+# Park a pet without deleting the line by writing "pet off:" instead of "pet:".
+# Anything after a # is a comment. Blank lines are fine.
+#
+# Your shrink tool goes on its own line:
+#
+#     tool: id=0x1374
+"""
+
+
+def script_folder():
+    """The folder this script is in, or "".
+
+    Misc.CurrentScriptDirectory() FIRST. It is the only thing that is right
+    when Razor execs the script: Razor's working directory is the CLIENT ROOT,
+    not the Scripts folder, so a bare relative path reads and writes somewhere
+    else entirely. __file__ is the fallback for running this outside Razor.
+    """
+    try:
+        base = Misc.CurrentScriptDirectory() or ""
+    except Exception:
+        base = ""
+    if base:
+        return base
+    try:
+        return os.path.dirname(os.path.abspath(__file__))
+    except Exception:
+        return ""
+
+
+def pet_file_path():
+    """Where the pet file lives, or "" when it cannot be placed."""
+    if not PET_FILE:
+        return ""
+    folder = script_folder()
+    if not folder:
+        return ""
+    return os.path.join(folder, PET_FILE)
+
+
+def parse_number(raw):
+    """0x25AD or 9645 -> int. None for blank/any/none. Raises on nonsense."""
+    text = (raw or "").strip().lower()
+    if text in ("", "any", "none", "-"):
+        return None
+    return int(text, 16) if text.startswith("0x") else int(text, 10)
+
+
+def parse_pet_fields(rest):
+    """The "| k=v | k=v" tail of a line -> dict. Raises ValueError on a typo.
+
+    An UNKNOWN KEY IS AN ERROR, not something to ignore. "nmae=Fluffy" quietly
+    ignored is a pet that comes out when it should not have, and the player has
+    no way to tell that from a filter that simply did not match.
+    """
+    out = {}
+    for chunk in rest:
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "=" not in chunk:
+            raise ValueError("%r is not key=value" % chunk[:30])
+        key, _, value = chunk.partition("=")
+        key = key.strip().lower()
+        value = value.strip()
+        if key in ("id", "hue", "count"):
+            try:
+                out[key] = parse_number(value)
+            except Exception:
+                raise ValueError("%s=%r is not a number" % (key, value[:20]))
+        elif key == "name":
+            out["name"] = value
+        else:
+            raise ValueError("there is no %r setting (try id, hue, name or "
+                             "count)" % key[:20])
+    return out
+
+
+def parse_pet_line(line):
+    """One line -> ("pet"|"tool"|"", entry_or_None, "problem").
+
+    Returns a kind of "" for a line that is not addressed to us at all
+    (comment, blank, version), which is not a problem.
+    """
+    text = line.split("#")[0].strip()
+    if not text:
+        return "", None, ""
+    if ":" not in text:
+        return "", None, ("%r is not a setting - lines look like "
+                          "\"pet: name | id=0x25AD\"" % text[:40])
+
+    head, _, tail = text.partition(":")
+    head = head.strip().lower()
+    parts = [p for p in tail.split("|")]
+
+    if head == "version":
+        return "", None, ""
+
+    if head == "tool":
+        try:
+            fields = parse_pet_fields(parts)
+        except ValueError as err:
+            return "tool", None, str(err)
+        if fields.get("id") is None:
+            return "tool", None, "the tool line has no id"
+        return "tool", {"id": fields["id"], "hue": fields.get("hue")}, ""
+
+    if head not in ("pet", "pet off"):
+        return "", None, "%r is not something this file understands" % head[:20]
+
+    label = (parts[0] if parts else "").strip()
+    try:
+        fields = parse_pet_fields(parts[1:])
+    except ValueError as err:
+        return "pet", None, str(err)
+    if fields.get("id") is None:
+        return "pet", None, "%s has no id" % (label or "this pet")
+
+    return "pet", {"enabled": head == "pet",
+                   "label": label or "0x%04X" % fields["id"],
+                   "id": fields["id"], "hue": fields.get("hue"),
+                   "name": fields.get("name", ""),
+                   "count": fields.get("count")}, ""
+
+
+def read_pet_file(path):
+    """(pets, tool_or_None, [(line number, problem)]) from `path`."""
+    pets = []
+    tool = None
+    problems = []
+    try:
+        with open(path, "r") as handle:
+            lines = handle.read().split(chr(10))
+    except Exception as exc:
+        return [], None, [(0, "could not be read (%s)" % exc)]
+
+    for number, line in enumerate(lines, 1):
+        kind, entry, problem = parse_pet_line(line)
+        if problem:
+            problems.append((number, problem))
+            continue
+        if kind == "pet":
+            pets.append(entry)
+        elif kind == "tool":
+            tool = entry
+    return pets, tool, problems
+
+
+def file_safe(text):
+    """Text that cannot break a line of the pet file.
+
+    | SEPARATES FIELDS AND # STARTS A COMMENT, so a pet called "Mike | Hawk"
+    would write a line that reads back as a parse error - and the player would
+    lose that pet from a file with nothing visibly wrong with it. Pet names are
+    player-chosen on this shard, so this is reachable, not theoretical.
+
+    A space in place of the character is the right trade: the label is only a
+    human-readable tag, and the "name" filter is matched as a SUBSTRING of the
+    tooltip, so the field it is compared against is cut the same way.
+    """
+    out = text or ""
+    for bad in ("|", "#", chr(10), chr(13), chr(9)):
+        out = out.replace(bad, " ")
+    return " ".join(out.split())
+
+
+def format_pet_line(entry):
+    """One entry back out as a line this file can read again."""
+    bits = ["pet%s: %s" % ("" if entry.get("enabled", True) else " off",
+                           file_safe(entry.get("label"))),
+            "id=0x%04X" % entry["id"]]
+    if entry.get("hue") is not None:
+        bits.append("hue=0x%04X" % entry["hue"])
+    if entry.get("name"):
+        bits.append("name=%s" % file_safe(entry["name"]))
+    if entry.get("count"):
+        bits.append("count=%d" % entry["count"])
+    return " | ".join(bits)
+
+
+def write_pet_file(pets, tool):
+    """Write the pet file. (True, path) or (False, why not).
+
+    THE OLD FILE IS READ BACK AND COMPARED before this reports success. A
+    half-written file is a file that loads some of somebody's pets, which is
+    the failure that looks most like working.
+    """
+    path = pet_file_path()
+    if not path:
+        return False, ("the script's own folder could not be found, so there "
+                       "is nowhere to put it")
+
+    # PET_FILE_HEADER already ends in a newline, so it is joined WITHOUT a
+    # blank line after it - otherwise the file opens with a gap in it.
+    body = [PET_FILE_HEADER % SCRIPT_VERSION, "version: 1", ""]
+    for entry in pets:
+        body.append(format_pet_line(entry))
+    if tool:
+        body.append("")
+        body.append("tool: id=0x%04X%s"
+                    % (tool["id"],
+                       "" if tool.get("hue") is None
+                       else " | hue=0x%04X" % tool["hue"]))
+    body.append("")
+
+    try:
+        with open(path, "w") as handle:
+            handle.write(chr(10).join(body))
+    except Exception as exc:
+        return False, "could not be written (%s)" % exc
+
+    # READ IT BACK. This guards the DISK, not the formatter - file_safe is
+    # what stops a pet's name breaking a line, and it has its own test. What
+    # is left for this to catch is a short write, an encoding surprise, or
+    # something else holding the file open, and on Windows all three happen.
+    back, back_tool, problems = read_pet_file(path)
+    if problems or len(back) != len(pets) or (tool and not back_tool):
+        return False, ("it was written but does not read back correctly - "
+                       "%d of %d pet(s), %d problem(s)"
+                       % (len(back), len(pets), len(problems)))
+    return True, path
+
+
+def configured_statues():
+    """(raw entries, where they came from). The pet file wins when it exists.
+
+    Falls back to PET_STATUES rather than to nothing: a player who has been
+    editing section 3 by hand since before the pet file existed must not lose
+    their list to a typo in a file they have never heard of.
+    """
+    path = pet_file_path()
+    if path and os.path.exists(path):
+        pets, tool, problems = read_pet_file(path)
+        for number, problem in problems:
+            where = "line %d" % number if number else "the file"
+            log("%s, %s: %s" % (PET_FILE, where, problem), HUE_BAD)
+        if problems:
+            log("   Those line(s) were skipped. Everything else was read.",
+                HUE_INFO)
+        if pets:
+            if tool:
+                adopt_tool(tool)
+            return pets, path
+        log("%s has no usable pet lines, so the list inside the script is "
+            "being used instead." % PET_FILE, HUE_WARN)
+        log("   Set SETUP_MODE = True and run this again to rebuild it.",
+            HUE_INFO)
+    return list(PET_STATUES), ""
+
+
+def adopt_tool(tool):
+    """Let the pet file's tool line stand in for section 4.
+
+    THE CONFIG CONSTANTS ARE DELIBERATELY OVERWRITTEN, and the swap is logged
+    with both values. The alternative - reading the tool from the file and
+    then ignoring it - is the worst of the three options, because SETUP_MODE
+    would be writing down something that never takes effect.
+    """
+    global SHRINK_TOOL_ID, SHRINK_TOOL_HUE
+    if int(tool["id"]) == int(SHRINK_TOOL_ID) \
+            and tool.get("hue") == SHRINK_TOOL_HUE:
+        return
+    log("Shrink tool from %s: id 0x%04X, %s   (section 4 says id 0x%04X, %s)"
+        % (PET_FILE, tool["id"], describe_hue(tool.get("hue")),
+           SHRINK_TOOL_ID, describe_hue(SHRINK_TOOL_HUE)), HUE_INFO)
+    SHRINK_TOOL_ID = int(tool["id"])
+    SHRINK_TOOL_HUE = tool.get("hue")
+
+
 def preflight():
     log("Pet Command Center v%s" % SCRIPT_VERSION, HUE_STEP)
 
@@ -320,16 +720,29 @@ def preflight():
         log("No backpack found - cannot do anything.", HUE_BAD)
         return None
 
-    statues = valid_statues()
+    raw, source = configured_statues()
+    statues = valid_statues(raw)
     if not statues:
         log("No usable pet statues configured.", HUE_BAD)
         log("Set SETUP_MODE = True and run this again to build the list.",
             HUE_WARN)
         return None
 
+    if source:
+        log("Pets read from %s" % source, HUE_GOOD)
+    elif PET_FILE:
+        log("No %s yet - using the list inside the script. Run SETUP_MODE to "
+            "write one." % PET_FILE, HUE_INFO)
+
     log("%d pet statue(s) configured:" % len(statues), HUE_GOOD)
     for entry in statues:
         log("   %-18s %s" % (entry["label"], describe_entry(entry)))
+    if HUE_MUST_MATCH:
+        log("HUE_MUST_MATCH is on: a statue whose colour has changed will NOT "
+            "be found. Dyeing a pet dyes its statue.", HUE_WARN)
+    elif any(e["hue"] is not None for e in statues):
+        log("Hues above are hints, not requirements - dyeing a pet cannot "
+            "hide its statue.", HUE_INFO)
 
     log("Shrink tool: id 0x%04X, %s   (up to %d pet(s) within %d tiles)"
         % (SHRINK_TOOL_ID, describe_hue(SHRINK_TOOL_HUE),
@@ -368,57 +781,112 @@ def refresh_pack():
     return backpack
 
 
-def find_in_pack(item_id, hue, retry=True):
-    """One item from the backpack by id and optional hue."""
+def items_by_id(item_id, retry=True):
+    """Every backpack item with this ItemID, WHATEVER ITS HUE.
+
+    The hue is deliberately not passed to Razor. See narrow_by_hue.
+    """
     backpack = Player.Backpack
     if backpack is None:
-        return None
+        return []
 
-    wanted_hue = -1 if hue is None else hue
+    found = None
     try:
-        found = Items.FindByID(item_id, wanted_hue, backpack.Serial)
+        found = Items.FindAllByID(item_id, -1, backpack.Serial, 0)
     except Exception as exc:
-        debug("Lookup of 0x%04X failed: %s" % (item_id, exc), HUE_WARN)
-        found = None
+        debug("FindAllByID(0x%04X) failed: %s" % (item_id, exc), HUE_WARN)
 
-    if found is None and retry:
+    items = list(found or [])
+    if not items and retry:
         # Could be a stale Contains snapshot rather than a missing item.
         refresh_pack()
-        return find_in_pack(item_id, hue, retry=False)
-    return found
+        return items_by_id(item_id, retry=False)
+
+    if not items:
+        # Last resort: some builds are fussy about FindAllByID's arguments, so
+        # fall back to the single-item call rather than reporting nothing.
+        single = None
+        try:
+            single = Items.FindByID(item_id, -1, backpack.Serial)
+        except Exception as exc:
+            debug("FindByID(0x%04X) failed: %s" % (item_id, exc), HUE_WARN)
+        if single is not None:
+            items = [single]
+    return items
+
+
+def hue_of(item):
+    try:
+        return int(item.Hue)
+    except Exception:
+        return None
+
+
+def hues_present(items):
+    """"0x0AB0, 0x0776" for what is actually in the pack."""
+    seen = []
+    for item in items:
+        hue = hue_of(item)
+        if hue is not None and hue not in seen:
+            seen.append(hue)
+    return ", ".join("0x%04X" % h for h in sorted(seen)) or "no hue at all"
+
+
+def narrow_by_hue(item_id, items, hue):
+    """Apply a configured hue as a HINT, not as a filter.
+
+    THE BUG THIS FIXES (2026-12-01): re-hueing a pet re-hues its STATUE. With
+    the hue passed to Razor as a search term, every statue the player had dyed
+    went missing at once - each one reported "not in your pack" while sitting
+    right there in it.
+
+    A pet is identified by its ItemID. A hue is only ever useful for telling
+    apart two items that SHARE an ID, and even then the pet's name is the
+    better splitter, because a dye tub cannot change it. So a hue that matches
+    nothing is treated as out of date rather than as a reason to give up - and
+    it is said out loud, with the hue that is actually there, so the player can
+    fix the config if they want to rather than wondering what broke.
+    """
+    if hue is None or not items:
+        return items
+
+    same = [item for item in items if hue_of(item) == hue]
+    if same:
+        return same
+
+    if HUE_MUST_MATCH:
+        log("0x%04X: nothing of hue 0x%04X in your pack (it has %s). "
+            "HUE_MUST_MATCH is True, so this is being skipped."
+            % (item_id, hue, hues_present(items)), HUE_BAD)
+        return []
+
+    # ONCE PER RUN, not once per lookup: deploy calls this for every entry and
+    # the shrink loop calls it for every pet, and ten copies of the same
+    # warning buries the one line that says a pet could not be released.
+    if item_id not in _hue_drift:
+        _hue_drift[item_id] = True
+        log("0x%04X: hue has changed - config says 0x%04X, your pack has %s. "
+            "Using it anyway." % (item_id, hue, hues_present(items)),
+            HUE_WARN)
+        log("   Re-dyeing a pet re-dyes its statue. Nothing is broken. Set "
+            "that hue to None to silence this.", HUE_INFO)
+    return items
 
 
 def find_all_in_pack(item_id, hue, retry=True):
     """EVERY matching item in the backpack, not just the first.
 
     Items.FindByID returns a single item. That is fine for statues, which each
-    have their own id and hue, but every shrunken pet is id 0x2107 hue 0x0000 -
-    so asking for one and stopping released one pet and quietly left the rest
-    in the pack.
+    have their own id, but every shrunken pet is id 0x2107 - so asking for one
+    and stopping released one pet and quietly left the rest in the pack.
     """
-    backpack = Player.Backpack
-    if backpack is None:
-        return []
+    return narrow_by_hue(item_id, items_by_id(item_id, retry), hue)
 
-    wanted_hue = -1 if hue is None else hue
-    found = None
-    try:
-        found = Items.FindAllByID(item_id, wanted_hue, backpack.Serial, 0)
-    except Exception as exc:
-        debug("FindAllByID(0x%04X) failed: %s" % (item_id, exc), HUE_WARN)
 
-    items = list(found or [])
-    if not items and retry:
-        refresh_pack()
-        return find_all_in_pack(item_id, hue, retry=False)
-
-    if not items:
-        # Last resort: some builds are fussy about FindAllByID's arguments, so
-        # fall back to the single-item call rather than reporting nothing.
-        single = find_in_pack(item_id, hue, retry=False)
-        if single is not None:
-            items = [single]
-    return items
+def find_in_pack(item_id, hue, retry=True):
+    """One item from the backpack by id, hue permitting."""
+    items = find_all_in_pack(item_id, hue, retry)
+    return items[0] if items else None
 
 
 def split_runtogether(raw):
@@ -756,90 +1224,298 @@ def ask_for_item(prompt):
     return item
 
 
-def run_setup():
-    log("SETUP MODE - nothing will be deployed or shrunk.", HUE_STEP)
-    log("Click each PET STATUE in your pack, one at a time.", HUE_INFO)
-    log("Press ESC (cancel the target) when you have done them all.", HUE_INFO)
+def pack_items():
+    """Everything in the backpack, or []."""
+    backpack = Player.Backpack
+    if backpack is None:
+        return []
+    refresh_pack()
+    try:
+        return list(backpack.Contains or [])
+    except Exception:
+        return []
 
-    entries = []
+
+def looks_like_a_pet_item(item):
+    """Does this pack item carry a CREATURE'S name in its tooltip?
+
+    That is what separates a statue or a shrunken pet from the rest of a
+    backpack: it is named after an animal, "Name: Mike Hawk Breed:
+    TownInvader". A pile of ingots has no such field.
+
+    A HINT FOR THE SCAN ONLY. Nothing is ever released on the strength of it -
+    the scan exists so a first-time player can see their own pets listed
+    before being asked to click anything, not to decide anything for them.
+    """
+    try:
+        text = item_tooltip_raw(item)
+    except Exception:
+        return False
+    for field in PET_NAME_FIELDS:
+        if tooltip_field(text, field):
+            return True
+    return False
+
+
+def scan_pack_for_pets():
+    """[(label, item)] for the pack items that look like pets."""
+    out = []
+    for item in pack_items():
+        if looks_like_a_pet_item(item):
+            out.append((pet_label(item), item))
+    return out
+
+
+def setup_banner():
+    log("=" * 58, HUE_STEP)
+    log("  FIRST-TIME SETUP.  Nothing will be deployed or shrunk.", HUE_STEP)
+    log("=" * 58, HUE_STEP)
+    log("Three steps and you are done:", HUE_INFO)
+    log("   1. I look in your backpack and list anything that looks like "
+        "a pet.")
+    log("   2. You click the ones you want - or take the whole list.")
+    log("   3. You click your shrink tool.")
+    path = pet_file_path()
+    if path:
+        log("I then write them to a file next to this script, so you will "
+            "NOT have to paste anything into it:", HUE_INFO)
+        log("   %s" % path, HUE_INFO)
+    else:
+        log("I cannot work out which folder this script is in, so I will "
+            "print the pets for you to paste in by hand instead.", HUE_WARN)
+
+
+def setup_scan():
+    """Step 1. What in the pack looks like a pet, listed for the player."""
+    log("")
+    log("STEP 1 of 3 - looking in your backpack...", HUE_STEP)
+    found = scan_pack_for_pets()
+    if not found:
+        log("   Nothing in there carries a creature's name in its tooltip.",
+            HUE_WARN)
+        log("   No problem - just click your statues yourself in step 2.",
+            HUE_INFO)
+        return found
+    log("   %d item(s) look like pets:" % len(found), HUE_GOOD)
+    for number, pair in enumerate(found, 1):
+        label, item = pair
+        log("   %2d. %-24s id 0x%04X  hue 0x%04X"
+            % (number, label[:24], item.ItemID, item.Hue or 0))
+    return found
+
+
+def setup_choose(found):
+    """Step 2. What the player picked - or all of `found` if they pressed ESC.
+
+    ESC MEANING "take the lot" is the whole point. The common case is a player
+    whose pets are all in the one bag and who wants all of them, and for them
+    setup is now one keypress.
+    """
+    log("")
+    log("STEP 2 of 3 - which ones do you want?", HUE_STEP)
+    if found:
+        log("   Click each pet in your pack, one at a time.", HUE_INFO)
+        log("   OR press ESC right now to take all %d of them." % len(found),
+            HUE_GOOD)
+    else:
+        log("   Click each pet statue in your pack, one at a time.", HUE_INFO)
+        log("   Press ESC when you have done them all.", HUE_INFO)
+
+    picked = []
+    seen = {}
     while True:
-        item = ask_for_item("Target pet statue #%d (ESC when finished)"
-                            % (len(entries) + 1))
+        item = ask_for_item("Click pet #%d   (ESC when you are done)"
+                           % (len(picked) + 1))
         if item is None:
             break
-        pet = pet_label(item)
-        label = pet or item.Name or "Pet %d" % (len(entries) + 1)
-        entries.append((label, item.ItemID, item.Hue, pet))
-        log("   got %s - id 0x%04X, hue 0x%04X"
-            % (label, item.ItemID, item.Hue), HUE_GOOD)
+        if item.Serial in seen:
+            log("   That is the same item as #%d - not adding it twice."
+                % seen[item.Serial], HUE_WARN)
+            continue
+        label = pet_label(item) or item.Name or "Pet %d" % (len(picked) + 1)
+        seen[item.Serial] = len(picked) + 1
+        picked.append((label, item))
+        log("   %d. %-24s id 0x%04X  hue 0x%04X   <- got it"
+            % (len(picked), label[:24], item.ItemID, item.Hue or 0), HUE_GOOD)
 
-    if not entries:
-        log("No statues targeted, so there is nothing to write.", HUE_WARN)
+    if not picked and found:
+        log("   ESC on an empty list, so I am taking all %d item(s) the scan "
+            "found." % len(found), HUE_GOOD)
+        return list(found)
+    return picked
 
-    log("", HUE_INFO)
-    tool = ask_for_item("Now target your SHRINK TOOL (ESC to skip)")
 
-    # Build the paste-ready block.
-    del _setup_lines[:]
-    setup_line("", HUE_INFO)
-    setup_line("=" * 60, HUE_STEP)
-    setup_line("COPY THE LINES BELOW INTO SECTION 3 AND 4, THEN SET "
-               "SETUP_MODE = False", HUE_STEP)
-    setup_line("=" * 60, HUE_STEP)
-    setup_line("")
-    # Items sharing an id and hue are indistinguishable - every shrunken pet is
-    # 0x2107/0x0000. Emitting one entry per click would make all but the first
-    # redundant, so those get ONE entry qualified by the pet's own name, or a
-    # single catch-all if the tooltip carries no name to go on.
-    kinds = {}
-    for label, item_id, hue, pet in entries:
-        kinds.setdefault((item_id, hue), []).append((label, pet))
+def setup_pick_tool():
+    """Step 3. The shrink tool, or None to keep what section 4 already says."""
+    log("")
+    log("STEP 3 of 3 - your shrink tool", HUE_STEP)
+    log("   Click it in your pack. ESC keeps the one already set "
+        "(id 0x%04X)." % SHRINK_TOOL_ID, HUE_INFO)
+    item = ask_for_item("Click your SHRINK TOOL   (ESC to skip)")
+    if item is None:
+        log("   Skipped - keeping id 0x%04X." % SHRINK_TOOL_ID, HUE_INFO)
+        return None
+    log("   Got it - id 0x%04X." % item.ItemID, HUE_GOOD)
+    # NO HUE, deliberately. See setup_entries.
+    return {"id": item.ItemID, "hue": None}
 
-    shared = [k for k, v in kinds.items() if len(v) > 1]
-    if shared:
-        setup_line("# Some of these share an item id and hue, so they can only")
-        setup_line("# be told apart by the pet's name from the tooltip.")
 
-    setup_line("PET_STATUES = [")
-    for label, item_id, hue, pet in entries:
-        safe = (label or "").replace('"', "'")
-        is_shared = len(kinds[(item_id, hue)]) > 1
-        if is_shared and pet:
-            setup_line('    {"enabled": True, "label": "%s", "id": 0x%04X, '
-                       '"hue": 0x%04X, "name": "%s"},'
-                       % (safe, item_id, hue, pet.replace('"', "'")))
-        elif is_shared:
-            # No name to filter on - one catch-all releases all of them.
-            if (item_id, hue) in shared:
-                setup_line('    {"enabled": True, "label": "All %s", '
-                           '"id": 0x%04X, "hue": 0x%04X},'
-                           % (safe, item_id, hue))
-                shared.remove((item_id, hue))
+def setup_entries(picked):
+    """[(label, item)] -> pet entries, carrying as little as will do the job.
+
+    NO HUE UNLESS A HUE IS THE ONLY THING LEFT. Writing hues down is what
+    broke this script for the player who reported it: they dyed their animals,
+    every statue changed colour with them, and every entry stopped matching at
+    once. The ItemID is what identifies a pet. A hue only earns its place when
+    two CHOSEN items share an ItemID and carry no creature name to tell them
+    apart, and even then the pet file says so in a comment.
+    """
+    by_id = {}
+    for label, item in picked:
+        by_id.setdefault(item.ItemID, []).append(item)
+
+    entries = []
+    for label, item in picked:
+        group = by_id[item.ItemID]
+
+        if len(group) == 1:
+            entries.append({"enabled": True, "label": label,
+                            "id": item.ItemID, "hue": None, "name": "",
+                            "count": None})
+            continue
+
+        # Several of the same ItemID. Every shrunken pet on this shard is
+        # 0x2107, so one entry per click would make all but the first
+        # redundant - one entry already releases every item that matches it.
+        name = pet_label(item)
+        if name and name != (item.Name or ""):
+            entries.append({"enabled": True, "label": label,
+                            "id": item.ItemID, "hue": None, "name": name,
+                            "count": None})
+        elif len(set(i.Hue for i in group)) == len(group):
+            # Last resort, and it will stop working if these get dyed.
+            entries.append({"enabled": True, "label": label,
+                            "id": item.ItemID, "hue": item.Hue, "name": "",
+                            "count": None})
+        elif not any(e["id"] == item.ItemID for e in entries):
+            # Nothing tells them apart at all, so ONE catch-all releases the
+            # whole lot - which is what was wanted anyway.
+            entries.append({"enabled": True, "label": "All %s" % label,
+                            "id": item.ItemID, "hue": None, "name": "",
+                            "count": None})
+    return entries
+
+
+def setup_verify(entries):
+    """Search the pack with the new list and report it entry by entry.
+
+    THE POINT OF THIS STEP: setup used to hand over a block of text and stop.
+    When it was wrong - a hue baked in, a name filter matching nothing - the
+    player found out later, in a fight, when a pet did not come out.
+    """
+    log("")
+    log("Checking that list against your backpack...", HUE_STEP)
+    statues = valid_statues(entries)
+    if not statues:
+        log("   None of it survived validation, so nothing was written.",
+            HUE_BAD)
+        return []
+
+    missing = []
+    for entry in statues:
+        matches = find_all_in_pack(entry["id"], entry["hue"])
+        if entry.get("name"):
+            matches = [item for item in matches
+                       if entry["name"].lower() in item_tooltip(item)]
+        if matches:
+            log("   OK    %-22s finds %d item(s)"
+                % (entry["label"][:22], len(matches)), HUE_GOOD)
         else:
-            setup_line('    {"enabled": True, "label": "%s", '
-                       '"id": 0x%04X, "hue": 0x%04X},' % (safe, item_id, hue))
-    setup_line("]")
-    setup_line("")
-    if tool is not None:
-        setup_line("SHRINK_TOOL_ID = 0x%04X" % tool.ItemID)
-        setup_line("SHRINK_TOOL_HUE = 0x%04X" % tool.Hue)
-        setup_line("")
-        setup_line("# If the tool is not found later, try SHRINK_TOOL_HUE = "
-                   "None (any hue).")
-    else:
-        setup_line("# Shrink tool skipped - section 4 left as it was.")
-    setup_line("")
-    setup_line("=" * 60, HUE_STEP)
+            missing.append(entry["label"])
+            log("   MISS  %-22s finds NOTHING  (%s)"
+                % (entry["label"][:22], describe_entry(entry)), HUE_BAD)
 
-    try:
-        with open(SETUP_DUMP_PATH, "w") as fh:
-            fh.write("\n".join(_setup_lines))
-        log("Also written to %s" % SETUP_DUMP_PATH, HUE_GOOD)
-        log("Open that file and copy from there - easier than the journal.",
-            HUE_INFO)
-    except Exception as exc:
-        log("Could not write %s (%s) - copy from the journal instead."
-            % (SETUP_DUMP_PATH, exc), HUE_WARN)
+    if missing:
+        log("   %d of them find nothing: %s"
+            % (len(missing), ", ".join(missing)), HUE_WARN)
+        log("   They are still being written. Check those before you rely "
+            "on them.", HUE_WARN)
+    return statues
+
+
+def python_entry(entry):
+    """One entry as a line of Python, for the paste-it-by-hand fallback."""
+    bits = ['"enabled": True',
+            '"label": "%s"' % (entry["label"] or "").replace('"', "'"),
+            '"id": 0x%04X' % entry["id"]]
+    if entry.get("hue") is not None:
+        bits.append('"hue": 0x%04X' % entry["hue"])
+    if entry.get("name"):
+        bits.append('"name": "%s"' % entry["name"].replace('"', "'"))
+    if entry.get("count"):
+        bits.append('"count": %d' % entry["count"])
+    return "    {%s}," % ", ".join(bits)
+
+
+def setup_paste_fallback(entries, tool):
+    """Only reached when the pet file could not be placed or written."""
+    setup_line("Paste these into section 3, then set SETUP_MODE = False:",
+               HUE_WARN)
+    setup_line("")
+    setup_line("PET_STATUES = [")
+    for entry in entries:
+        setup_line(python_entry(entry))
+    setup_line("]")
+    if tool:
+        setup_line("")
+        setup_line("SHRINK_TOOL_ID = 0x%04X" % tool["id"])
+        setup_line("SHRINK_TOOL_HUE = None")
+
+
+def run_setup():
+    """The whole of first-time setup. Returns the entries it settled on."""
+    del _setup_lines[:]
+    del _setup_pets[:]
+    del _setup_tool[:]
+
+    setup_banner()
+    picked = setup_choose(setup_scan())
+
+    if not picked:
+        log("")
+        log("Nothing was picked, so there is nothing to write.", HUE_WARN)
+        log("Run this again and either click your statues, or press ESC at "
+            "step 2 to take everything the scan found.", HUE_INFO)
+        return []
+
+    tool = setup_pick_tool()
+    entries = setup_entries(picked)
+    setup_verify(entries)
+
+    _setup_pets.extend(entries)
+    if tool:
+        _setup_tool.append(tool)
+
+    written, detail = write_pet_file(entries, tool)
+
+    log("")
+    log("=" * 58, HUE_STEP)
+    if written:
+        log("  DONE - %d pet(s) written to:" % len(entries), HUE_GOOD)
+        log("  %s" % detail, HUE_GOOD)
+        log("=" * 58, HUE_STEP)
+        log("ONE THING LEFT: set SETUP_MODE = False at the top of this "
+            "script, save it, and run it again.", HUE_STEP)
+        log("Section 3 and section 4 do NOT need touching - the file above "
+            "is what gets read from now on.", HUE_INFO)
+        log("Open it in Notepad any time to rename a pet, reorder them, or "
+            "park one. It explains its own format.", HUE_INFO)
+        log("Then say \"%s\" in game." % DEPLOY_PHRASE, HUE_GOOD)
+    else:
+        log("  THE PET FILE COULD NOT BE WRITTEN: %s" % detail, HUE_BAD)
+        log("=" * 58, HUE_STEP)
+        setup_paste_fallback(entries, tool)
+    return entries
 
 
 # =============================================================================

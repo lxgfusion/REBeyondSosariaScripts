@@ -1,17 +1,33 @@
-"""Tests for Scripts/resource_order_runner.py.
+"""Tests for the resource order filler - both copies of it.
 
 Reads the script, strips the trailing main() call, execs it against stub Razor
 objects and calls the REAL functions, so there is no copied logic to drift.
 Fixtures are verbatim captures from live runs.
 
+THERE ARE TWO COPIES, deliberately:
+
+    Scripts/Resource_Runner_Gumped.py   the one being run and the one these
+                                        tests exercise - the sweep, the status
+                                        window, the quiet message area and the
+                                        hand-in's pack check.
+
+    Scripts/resource_order_runner.py    FROZEN at 2026-11-13.1, the copy to
+                                        fall back to. Pinned by
+                                        test_the_frozen_fallback_has_not_
+                                        drifted, which insists every shared
+                                        definition is byte-identical.
+
     python tests/test_resource_order_runner.py
 """
+import ast
+import io
 import os
 import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCRIPT = os.path.join(HERE, "..", "Scripts", "resource_order_runner.py")
+SCRIPT = os.path.join(HERE, "..", "Scripts", "Resource_Runner_Gumped.py")
+FROZEN = os.path.join(HERE, "..", "Scripts", "resource_order_runner.py")
 
 _checks = []
 
@@ -82,6 +98,13 @@ def load(items=None):
     }
     exec(compile(source, SCRIPT, "exec"), module)
     module["props"] = lambda item: list(getattr(item, "tooltip", []))
+
+    # THE WINDOW IS OFF unless a test turns it on. It ships on, and the stub
+    # Gumps here answers CreateGump with None, so every draw throws and
+    # status_draw swallows it - which meant every test in this file depended
+    # on that catch by accident. A mutation that removed it then ERRORED a
+    # dozen unrelated tests instead of failing the one written for it.
+    module["_status"]["on"] = False
     return module
 
 
@@ -909,14 +932,21 @@ def test_trash_runs_before_filling(m):
     for node in ast.walk(lap):
         if isinstance(node, ast.Call):
             name = getattr(node.func, "id", None)
-            if name in ("trash_junk", "fill_orders"):
+            if name in ("bin_the_junk", "fill_orders"):
                 order.append((node.lineno, name))
     order.sort()
     names = [n for _line, n in order]
+    # bin_the_junk, not trash_junk: the lap calls the one that keeps going
+    # until the pack has none left, because one call of trash_junk stops at
+    # TRASH_MAX_PER_LAP and a hand-in pays out an item per deed.
     check("both called in the lap", sorted(set(names)),
-          ["fill_orders", "trash_junk"])
-    check("trash first", names.index("trash_junk") < names.index("fill_orders"),
-          True)
+          ["bin_the_junk", "fill_orders"])
+    # Through a sentinel: a mutation that takes the bin out of the lap
+    # leaves the name out of this list altogether, and index() RAISES on
+    # that - which kills the runner and masks every test after it.
+    check("the bin runs first",
+          0 <= _step_at(names, "bin_the_junk")
+          < _step_at(names, "fill_orders"), True)
 
 
 def test_circuit_runes_match_the_runebook(m):
@@ -979,7 +1009,11 @@ def test_lap_count_is_a_safety_net_not_the_limit(m):
     """The run should end when a full pass fills nothing, having emptied what
     it can - not because it ran out of laps. At MAX_ORDERS_PER_RUN a lap, the
     old ceiling of 20 capped the whole run at 500 orders."""
-    check("bounded", 1 <= m["MAX_CYCLES"] <= 1000, True)
+    # 0 means unlimited - the barren-lap sweep is the terminator. Any other
+    # value is a deliberate bound for a test run, and must still be sane.
+    cycles = m["MAX_CYCLES"]
+    check("unlimited, or a sane bound", cycles == 0 or 1 <= cycles <= 1000, True)
+    check("the barren-lap floor is set", m["MIN_BARREN_LAPS"] >= 1, True)
 
 
 def test_run_ends_when_a_lap_fills_nothing(m):
@@ -1372,15 +1406,88 @@ def test_every_name_came_from_the_book(m):
 
 def test_book_typo_is_handled(m):
     """The book misspells Star Sapphire as "Star Saphhire" - and that spelling
-    carries 144 orders against 15 for the correct one."""
+    carries 144 orders against 15 for the correct one.
+
+    Both are real order types in the book and both have to be fillable. They
+    are one gem, so the correctly spelled entry mirrors the typo entry's stacks
+    instead of hunting for stacks of its own.
+    """
     by_name = dict((r["name"], r) for r in m["RESOURCES"])
     check("misspelling listed", "Star Saphhire" in by_name, True)
     check("correct spelling listed too", "Star Sapphire" in by_name, True)
-    check("typo entry looks for the real item name",
+    check("typo entry records the real item name",
           by_name["Star Saphhire"].get("item_name"), "Star Sapphire")
-    check("a stack resolves through item_name",
-          m["resource_of"](FakeItem("144 Star Sapphire", 144, 0x5FFF, 0)),
+
+    # Item Inspector, 2026-10-29: ItemID 0x0F0F, hue 0x0000, 37770 in one
+    # stack. Matching by graphic is what makes it findable when the stack's
+    # Name has not arrived - the whole pile was invisible without it.
+    check("the gem carries its confirmed graphic",
+          by_name["Star Saphhire"]["id"], 0x0F0F)
+    check("any hue of it counts", by_name["Star Saphhire"]["hue"], -1)
+    check("a nameless stack still resolves",
+          m["resource_of"](FakeItem("", 37770, 0x0F0F, 0x0000)),
           "Star Saphhire")
+    check("and a named one resolves to the same entry",
+          m["resource_of"](FakeItem("37770 Star Sapphire", 37770, 0x0F0F, 0)),
+          "Star Saphhire")
+
+    # The mirror must never claim a stack itself: if it did, which spelling
+    # won would depend on where the two sit in the table.
+    check("the correct spelling mirrors the typo entry",
+          by_name["Star Sapphire"].get("shares_stock_with"), "Star Saphhire")
+    check("and owns no graphic of its own",
+          by_name["Star Sapphire"]["id"], 0)
+
+
+def test_both_book_spellings_can_be_filled(m):
+    """"Star Sapphire: SKIPPED - not in the chest census at all", with 37770 of
+    them sitting in the chest.
+
+    resource_of can only name a stack once, so the typo entry took every stack
+    and the correct spelling starved - its 15 orders unfillable every lap, for
+    no reason the log could explain.
+    """
+    gem = FakeItem("37770 Star Sapphire", 37770, 0x0F0F, 0x0000, serial=0x4120)
+    chest = FakeContainer([gem])
+    pools = m["all_resource_stacks"](chest)
+
+    check("the typo entry has the pile",
+          [int(s.Serial) for s in pools.get("Star Saphhire", [])], [0x4120])
+    check("and so does the correct spelling",
+          [int(s.Serial) for s in pools.get("Star Sapphire", [])], [0x4120])
+    check("it is the SAME stack, not a second pile",
+          pools["Star Sapphire"][0] is pools["Star Saphhire"][0], True)
+
+    # An empty chest must not invent a pool for the mirror.
+    empty = m["all_resource_stacks"](FakeContainer([]))
+    check("nothing mirrored out of an empty chest",
+          "Star Sapphire" in empty, False)
+
+
+def test_no_two_entries_claim_the_same_graphic(m):
+    """Two entries on one graphic is silent starvation: resource_of returns the
+    first, the census bins every stack under it, and the other is skipped every
+    lap as if the chest were empty. An entry that means to share says so."""
+    claimed = {}
+    for entry in m["RESOURCES"]:
+        if entry.get("by") == "name" or entry.get("shares_stock_with"):
+            continue
+        for hue in m["entry_hues"](entry):
+            key = (entry["id"], int(hue))
+            check("0x%04X hue %s is claimed once (%s)"
+                  % (entry["id"], hue, entry["name"]),
+                  claimed.get(key, entry["name"]), entry["name"])
+            claimed[key] = entry["name"]
+
+    # And a mirror must name an entry that exists, or it silently gets nothing.
+    names = set(r["name"] for r in m["RESOURCES"])
+    for entry in m["RESOURCES"]:
+        source = entry.get("shares_stock_with")
+        if source:
+            check("%s mirrors a real entry" % entry["name"],
+                  source in names, True)
+            check("%s does not mirror itself" % entry["name"],
+                  source == entry["name"], False)
 
 
 def test_per_resource_override_still_works(m):
@@ -2665,6 +2772,307 @@ def test_the_ids_move_when_a_column_moves(m):
         m["orders_column_order"] = saved_order
 
 
+class FilterSpy(object):
+    """A Gumps stub that remembers the last submit, for the filter tests."""
+
+    def __init__(self):
+        self.sent = {}
+
+    def SendAdvancedAction(self, gid, button, switches, ids, values):
+        self.sent = {"button": button, "ids": list(ids),
+                     "values": list(values)}
+
+    def SendAction(self, gid, button):
+        self.sent = {"button": button, "plain": True}
+
+    def WaitForGump(self, gid, ms):
+        return True
+
+    def HasGump(self, gid=None):
+        return True
+
+    def box(self, field):
+        return self.sent["values"][self.sent["ids"].index(field)]
+
+
+def test_no_fill_scan_ever_sees_a_finished_order(m):
+    """Reported with a capture: the book filtered to "Frostwo", 99 rows, and
+    Completed reading Yes down most of them - "when it's doing the completed
+    orders, it's still going through different resources ... this just wastes
+    time."
+
+    The Name filter brings a resource's finished orders back with everything
+    else, and find_first_order chooses on name and amount without ever reading
+    the Completed cell - which is just as well, because that cell is the one
+    Razor's string table drops when it is empty. So the BOOK is asked instead:
+    "No" goes in its own Completed box beside the name, on EVERY fill scan.
+
+    It used to be fill-only, for a reason that expired: a normal run was said
+    to WANT the finished ones, because the pull was rationed and could not
+    clear a backlog on its own. The sweep takes every row the Completed = Yes
+    filter shows now, so a finished order collected by the fill phase costs a
+    name submit, a rewind and a page scan to get what one press already gets.
+    """
+    spy = FilterSpy()
+    saved = {k: m[k] for k in ("Gumps", "log", "say_once", "PULL_COMPLETED")}
+    try:
+        m["Gumps"] = spy
+        m["log"] = lambda *a, **k: None
+        m["say_once"] = lambda *a, **k: None
+        m["PULL_COMPLETED"] = True
+        ids = m["orders_ids"]()
+
+        # A NORMAL RUN. This is the change: it used to send the name alone.
+        m["_fill_only"][0] = False
+        m["orders_action"](ids["item_filter"], "Iron Ingots")
+        check("an ordinary fill scan still filters by name",
+              spy.box(ids["item_field"]), "Iron Ingots")
+        check("and asks the book for the unfinished ones",
+              spy.box(ids["completed_field"]), m["UNFINISHED_FILTER_TEXT"])
+        check("the text is the one the column actually reads",
+              m["UNFINISHED_FILTER_TEXT"], "No")
+        check("which is not a substring of the finished one",
+              m["UNFINISHED_FILTER_TEXT"] in m["COMPLETED_FILTER_TEXT"],
+              False)
+        check("the other three boxes stay empty",
+              [v for i, v in zip(spy.sent["ids"], spy.sent["values"])
+               if i not in (ids["item_field"], ids["completed_field"])],
+              ["", "", ""])
+        check("and the submit is the button captured with both boxes set",
+              m["filter_button"](ids), ids["completed_filter"])
+
+        # FILL ONLY is unchanged - it did this already.
+        m["_fill_only"][0] = True
+        m["orders_action"](ids["item_filter"], "Iron Ingots")
+        check("fill only is no different now",
+              spy.box(ids["completed_field"]), m["UNFINISHED_FILTER_TEXT"])
+        m["_fill_only"][0] = False
+
+        # RESTATED ON EVERY PRESS. This is the half that is easy to miss: a
+        # field left out of a response is a filter CLEARED, so a Next Page
+        # that did not carry "No" would show finished orders again from
+        # page 2 onwards.
+        for button, what in ((m["ORDERS_NEXT_BUTTON"], "next page"),
+                             (m["ORDERS_PREV_BUTTON"], "previous page"),
+                             (ids["withdraw_base"], "a row withdrawal"),
+                             (ids["amount_sort"], "a sort")):
+            m["orders_action"](button, "Iron Ingots")
+            check("%s carries the name too" % what,
+                  spy.box(ids["item_field"]), "Iron Ingots")
+            check("%s does not drop the Completed filter" % what,
+                  spy.box(ids["completed_field"]),
+                  m["UNFINISHED_FILTER_TEXT"])
+
+        # THE SWEEP IS UNTOUCHED. It filters the same box to "Yes", and two
+        # values for one box is one value too many.
+        m["orders_action"](ids["completed_filter"],
+                           m["COMPLETED_FILTER_TEXT"],
+                           ids["completed_field"])
+        check("the finished sweep keeps its own Yes",
+              spy.box(ids["completed_field"]), m["COMPLETED_FILTER_TEXT"])
+        # guard 3, on its own: a five-column book, so "no Completed column"
+        # cannot be what is refusing it.
+        check("guard 3: the box its caller already owns is never taken over",
+              m["unfinished_filter"](ids, ids["completed_field"]), None)
+
+        # THE ESCAPE HATCH. With the sweep switched off and not in fill only,
+        # NOTHING would go looking for finished orders - so hiding them from
+        # the fill scan as well would leave them in the book for ever. That is
+        # the one case where the fill phase collecting them earns its cost.
+        m["PULL_COMPLETED"] = False
+        check("guard 1: with nothing else collecting them, they stay visible",
+              m["unfinished_filter"](ids, ids["item_field"]), None)
+        m["orders_action"](ids["item_filter"], "Iron Ingots")
+        check("so the scan goes back to the name alone",
+              spy.box(ids["completed_field"]), "")
+        m["_fill_only"][0] = True
+        check("but fill only still hides them - it must never take one",
+              m["unfinished_filter"](ids, ids["item_field"]) is not None,
+              True)
+        m["_fill_only"][0] = False
+        m["PULL_COMPLETED"] = True
+
+        # SWITCHED OFF BY CONFIG.
+        was = m["UNFINISHED_FILTER_TEXT"]
+        try:
+            m["UNFINISHED_FILTER_TEXT"] = ""
+            m["orders_action"](ids["item_filter"], "Iron Ingots")
+            check("an empty setting goes back to the name alone",
+                  spy.box(ids["completed_field"]), "")
+            # ON THE REFUSAL, not on the box. An empty string written into
+            # the box submits identically to no value at all, so the check
+            # above passes whether or not the setting is honoured - a
+            # mutation deleting it walked straight through.
+            check("and it is refused rather than submitted blank",
+                  m["unfinished_filter"](ids, ids["item_field"]), None)
+        finally:
+            m["UNFINISHED_FILTER_TEXT"] = was
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_fill_only"][0] = False
+
+
+def test_a_book_with_no_completed_column_is_not_filtered_into_silence(m):
+    """orders_ids() answers 0 for a missing column's FIELD, and 0 is the Item
+    box.
+
+    So the obvious version of this - write the text into
+    ids["completed_field"] - would, on a book where somebody removed the
+    Completed column, put "No" into the NAME box instead, filter the resource
+    away, and report every resource in the list as having no orders. Loud, but
+    pointed at completely the wrong thing.
+    """
+    spy = FilterSpy()
+    saved = {k: m[k] for k in ("Gumps", "log", "say_once",
+                               "ORDERS_COLUMNS_EXPECTED",
+                               "orders_column_order")}
+    try:
+        m["Gumps"] = spy
+        m["log"] = lambda *a, **k: None
+        m["say_once"] = lambda *a, **k: None
+        m["orders_column_order"] = lambda: []      # force the fallback
+        m["ORDERS_COLUMNS_EXPECTED"] = ["Item", "Amt To Gather",
+                                        "Amt Gathered", "Value Per"]
+        ids = m["orders_ids"]()
+        check("the trap is real - a missing column's field reads as the Item "
+              "box", ids["completed_field"], ids["item_field"])
+
+        m["_fill_only"][0] = True
+        m["orders_action"](ids["item_filter"], "Iron Ingots")
+        check("the name survives", spy.box(ids["item_field"]), "Iron Ingots")
+        check("and nothing else is submitted",
+              [v for i, v in zip(spy.sent["ids"], spy.sent["values"])
+               if i != ids["item_field"]], ["", "", ""])
+
+        # TWO GUARDS, AND THEY COVER EACH OTHER. With the Item box as the
+        # entry, "no Completed column" and "the caller already owns this
+        # box" both refuse, because a missing column reports field 0 and
+        # field 0 IS the Item box - so a mutation of either one alone
+        # survives the check above. Each is asserted on its own here, with
+        # an entry the other guard cannot catch.
+        #
+        # Do not "simplify" one away on the grounds that no test fails.
+        check("guard 1: no Completed column, whatever box is being filtered",
+              m["unfinished_filter"](ids, 1), None)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_fill_only"][0] = False
+
+
+def test_the_filter_submit_presses_the_button_that_was_captured(m):
+    """Either apply button would do - any press submits every field and the
+    server reads them all, which is exactly what keeps the Name filter alive
+    across a Next Page.
+
+    But the sequence that was captured working with both boxes set pressed
+    the COMPLETED column's, and on a gump whose ids have already moved twice
+    an evidenced sequence beats a derived one.
+    """
+    saved = {k: m[k] for k in ("log", "say_once")}
+    try:
+        m["log"] = lambda *a, **k: None
+        m["say_once"] = lambda *a, **k: None
+        ids = m["orders_ids"]()
+
+        # BOTH BOXES ARE SET ON EVERY FILL SCAN NOW, so the captured
+        # sequence is the one pressed every time. This used to expect the
+        # Item column's button here, back when only fill only set both.
+        m["_fill_only"][0] = False
+        check("an ordinary fill scan presses the Completed column's",
+              m["filter_button"](ids), ids["completed_filter"])
+        check("which is 10 + 6*4 + 2, the id the capture carried",
+              m["filter_button"](ids), 36)
+
+        m["_fill_only"][0] = True
+        check("and fill only is no different",
+              m["filter_button"](ids), ids["completed_filter"])
+
+        # The Item column's button is what is left for the one case where
+        # only the name goes in: nothing else would collect the finished
+        # orders, so they stay on the list.
+        m["_fill_only"][0] = False
+        was = m["PULL_COMPLETED"]
+        try:
+            m["PULL_COMPLETED"] = False
+            check("with the sweep off, only the name is submitted",
+                  m["unfinished_filter"](ids, ids["item_field"]), None)
+            check("so the Item column's button is pressed",
+                  m["filter_button"](ids), ids["item_filter"])
+        finally:
+            m["PULL_COMPLETED"] = was
+
+        # The finished pull presses its own, in EITHER mode - and the
+        # mode that proves it is fill only OFF, because with it on the next
+        # branch answers the same way and the check proves nothing.
+        m["_fill_only"][0] = False
+        check("the finished pull presses its own button outside fill only",
+              m["filter_button"](ids, ids["completed_field"]),
+              ids["completed_filter"])
+        m["_fill_only"][0] = True
+        check("and inside it",
+              m["filter_button"](ids, ids["completed_field"]),
+              ids["completed_filter"])
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_fill_only"][0] = False
+
+
+def test_both_filter_submits_ask_which_button_to_press(m):
+    """There are two places that submit a filter - the name filter in
+    find_first_order and the re-apply after a reopen in rewind_to_first_page
+    - and both hardcoded the Item column's button.
+
+    Deleting either call to filter_button leaves every behavioural test here
+    passing, because they drive orders_action directly. So the call sites are
+    pinned instead: the button handed to press_orders is ASKED FOR, never
+    picked out of the ids map.
+    """
+    import ast
+    with open(SCRIPT, "r", encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    funcs = {n.name: n for n in ast.walk(tree)
+             if isinstance(n, ast.FunctionDef)}
+
+    for name in ("find_first_order", "rewind_to_first_page"):
+        fn = funcs.get(name)
+        check("%s is there" % name, fn is not None, True)
+        if fn is None:
+            continue
+        # Every press_orders in it, and what it was handed as a button.
+        buttons = []
+        for node in ast.walk(fn):
+            if (isinstance(node, ast.Call)
+                    and getattr(node.func, "id", None) == "press_orders"
+                    and node.args):
+                buttons.append(node.args[0])
+        check("%s submits a filter" % name, len(buttons) >= 1, True)
+        # The button may be handed over directly or through a local, so a
+        # Name is followed back to what it was assigned in this function.
+        def source(arg):
+            if not isinstance(arg, ast.Name):
+                return arg
+            for node in ast.walk(fn):
+                if (isinstance(node, ast.Assign) and node.targets
+                        and isinstance(node.targets[0], ast.Name)
+                        and node.targets[0].id == arg.id):
+                    return node.value
+            return arg
+
+        asked = any(isinstance(source(arg), ast.Call)
+                    and getattr(source(arg).func, "id", None) == "filter_button"
+                    for arg in buttons)
+        check("%s asks filter_button which one" % name, asked, True)
+        # And does not reach past it to the Item column directly, which is
+        # the exact shape both of these had before.
+        hardcoded = any('"item_filter"' in ast.dump(source(arg))
+                        for arg in buttons)
+        check("%s does not reach for item_filter itself" % name,
+              hardcoded, False)
+
+
 def test_orders_action_puts_the_text_in_the_box_it_was_given(m):
     """The five boxes are submitted together. Text in the wrong one filters the
     wrong column, and leaving an old value in another stacks two filters."""
@@ -2686,6 +3094,9 @@ def test_orders_action_puts_the_text_in_the_box_it_was_given(m):
     saved = m["Gumps"]
     try:
         m["Gumps"] = FakeGumps()
+        # Explicitly off: this harness does not reset the module between
+        # tests, and in fill only the Completed box is no longer empty.
+        m["_fill_only"][0] = False
         ids = m["orders_ids"]()
         box = ids["completed_field"]
         m["orders_action"](ids["completed_filter"], "Yes", box)
@@ -2732,7 +3143,9 @@ def test_pulled_orders_count_towards_the_lap_being_productive(m):
     pull_line = None
     merge_line = None
     for node in ast.walk(lap):
-        if isinstance(node, ast.Call) and                 getattr(node.func, "id", None) == "pull_completed_orders":
+        # Via clear_the_finished_orders, which loops the pull until the book
+        # lists none - run_lap does not call the pull itself any more.
+        if isinstance(node, ast.Call) and                 getattr(node.func, "id", None) == "clear_the_finished_orders":
             pull_line = node.lineno
         if isinstance(node, ast.Assign):
             targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
@@ -2759,12 +3172,74 @@ def test_pulled_orders_count_towards_the_lap_being_productive(m):
 
 
 def test_the_pull_runs_until_the_book_is_clear(m):
-    """"15 at a time until no more show Yes". The backlog is cleared in
-    batches: a lap that pulls its 15 still hands them in, which counts as a
-    productive lap, so the run continues and the next lap takes the next 15."""
-    check("a batch per lap", m["COMPLETED_MAX_PULL"], 15)
-    check("bounded", m["COMPLETED_MAX_PULL"] >= 1, True)
+    """Finished orders come out until the PACK is full, not 15 a lap.
+
+    A deed showing Yes is already paid for - the resources are spent and it is
+    sitting in the book earning nothing - so clearing it always beats filling
+    something new. The old fixed batch of 15 meant a backlog of thousands took
+    hundreds of laps of travel to collect money already earned.
+
+    0 = no extra ceiling; pack space is the only bound, and that bound already
+    allows for the growth each hand-in causes.
+    """
+    check("no fixed batch size", m["COMPLETED_MAX_PULL"], 0)
+    check("not negative", m["COMPLETED_MAX_PULL"] >= 0, True)
     check("a page cap too", m["COMPLETED_MAX_PAGES"] >= 1, True)
+
+    # The pull must take its ceiling from the PACK, and from nothing else.
+    # orders_this_lap is min(pack room, MAX_ORDERS_PER_RUN), and that second
+    # term is a rule about filling: at 200 a lap, a backlog of thousands
+    # needed a lap of travel per 200 to collect money already earned.
+    import ast
+    with open(SCRIPT, "r", encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "pull_completed_orders":
+            body = ast.dump(node)
+            check("the pull asks pull_ceiling for its ceiling",
+                  "pull_ceiling" in body, True)
+            check("and not orders_this_lap",
+                  "orders_this_lap" in body, False)
+            # And it tells the lap whether MORE are still listed, which is
+            # what sends the lap back for another round.
+            check("it reports whether the book still lists more",
+                  "_more_finished" in body, True)
+            break
+    else:
+        check("pull_completed_orders exists", False, True)
+
+
+def test_finished_orders_outrank_filling(m):
+    """"must be completed before moving to ones that can be filled" - when the
+    pull has spent the pack budget, the lap fills nothing new."""
+    import ast
+    with open(SCRIPT, "r", encoding="utf-8") as fh:
+        src = fh.read()
+    tree = ast.parse(src)
+
+    lap = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "run_lap":
+            lap = node
+            break
+    check("run_lap exists", lap is not None, True)
+    if lap is None:
+        return
+
+    pull_line = fill_line = None
+    for node in ast.walk(lap):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if (node.func.id == "clear_the_finished_orders"
+                    and pull_line is None):
+                pull_line = node.lineno
+            if node.func.id == "fill_orders" and fill_line is None:
+                fill_line = node.lineno
+
+    check("the book is emptied of finished orders first",
+          pull_line is not None and fill_line is not None
+          and pull_line < fill_line, True)
+    check("and filling is skipped when they used the budget",
+          "filling nothing new this lap" in src, True)
 
 
 def test_priority_resources_lead_every_lap(m):
@@ -2867,31 +3342,145 @@ def test_a_replacement_order_is_collected_after_every_handin(m):
     if hand_in is None:
         return
 
-    calls = [n for n in ast.walk(hand_in)
+    # ONE give-loop now, in handin_pass, which both the main pass and the
+    # sweep go through - so the replacement is collected there, once, and a
+    # deed handed in by the sweep earns one just the same.
+    giver = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "handin_pass":
+            giver = node
+    check("handin_pass exists", giver is not None, True)
+    if giver is None:
+        return
+
+    calls = [n for n in ast.walk(giver)
              if isinstance(n, ast.Call)
              and getattr(n.func, "id", None) == "collect_replacement"]
-    # Once in the main pass, once in the sweep that follows it - a deed handed
-    # in by the sweep earns a replacement just the same.
-    check("collected after a hand-in, in both passes", len(calls), 2)
+    check("collected right after the deed goes across", len(calls), 1)
 
+    # AND NOTHING HANDS A DEED OVER ANYWHERE ELSE. That is what keeps a path
+    # from bypassing the pack check - which is the bug that put rewards on the
+    # floor.
+    with open(SCRIPT, "r", encoding="utf-8") as fh:
+        src = fh.read()
+    gives = []
+    for node in ast.walk(ast.parse(src)):
+        if (isinstance(node, ast.FunctionDef)
+                and node.name not in ("handin_pass", "give_deed")):
+            for inner in ast.walk(node):
+                if (isinstance(inner, ast.Call)
+                        and getattr(inner.func, "id", None) == "give_deed"):
+                    gives.append(node.name)
+    check("no function but handin_pass hands a deed over", gives, [])
+
+    # And both passes call it.
+    passes = [n for n in ast.walk(hand_in)
+              if isinstance(n, ast.Call)
+              and getattr(n.func, "id", None) == "handin_pass"]
+    check("the main pass and the sweep both go through it", len(passes), 2)
+
+    # In handin_pass now, with hand_in holding neither of them.
     for call in calls:
-        gives = [n for n in ast.walk(hand_in)
+        gives = [n for n in ast.walk(giver)
                  if isinstance(n, ast.Call)
                  and getattr(n.func, "id", None) == "give_deed"
                  and n.lineno < call.lineno]
         check("it follows a give_deed", len(gives) > 0, True)
 
 
-def test_the_replacement_is_capped(m):
-    """A menu that answers without ever producing a deed must not spin."""
-    check("there is a cap", m["NEW_ORDER_MAX_PER_TRIP"] >= 1, True)
-    check("and it is not unbounded", m["NEW_ORDER_MAX_PER_TRIP"] <= 200, True)
+def test_every_hand_in_asks_for_a_replacement(m):
+    """A lap that hands in more deeds than it collects runs the supply down.
 
-    collected = [m["NEW_ORDER_MAX_PER_TRIP"]]
-    check("at the cap it refuses to ask",
-          m["collect_replacement"](None, None, collected), False)
-    check("and the counter did not move",
-          collected[0], m["NEW_ORDER_MAX_PER_TRIP"])
+    The replacement takes the slot the handed-in deed freed, so collecting one
+    every time costs nothing in pack space - and those deeds are what the next
+    lap fills. NEW_ORDER_MAX_PER_TRIP was 60 against a lap of several hundred,
+    so most hand-ins earned nothing back.
+    """
+    check("no ceiling on replacements", m["NEW_ORDER_MAX_PER_TRIP"], 0)
+
+    saved = {k: m[k] for k in ("request_new_order", "read_deed", "stash_order",
+                               "log")}
+    try:
+        asked = []
+        m["request_new_order"] = lambda npc: asked.append(1) or FakeItem(
+            "A Resource Order Deed", 1, m["DEED_ID"], 0, serial=0x9000 + len(asked))
+        m["read_deed"] = lambda deed: ({"resource": "Iron Ingots"}, 0, 100)
+        m["stash_order"] = lambda deed, bag: True
+        m["log"] = lambda *a, **k: None
+
+        tally = {"taken": 0, "misses": 0}
+        for _ in range(250):
+            m["collect_replacement"](None, None, tally)
+        check("it asked after every one of 250 hand-ins", len(asked), 250)
+        check("and kept all 250", tally["taken"], 250)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_a_menu_that_gives_nothing_stops_being_asked(m):
+    """The spin guard that NEW_ORDER_MAX_PER_TRIP used to be.
+
+    Asking costs a context round trip and NEW_ORDER_SETTLE_MS each time, so an
+    NPC that has stopped giving orders must not be asked 200 times. Stopping on
+    consecutive REFUSALS is the better test than stopping on a count of
+    successes: it catches the real condition, and it never caps a good trip.
+    """
+    check("there is a miss limit", m["NEW_ORDER_MAX_MISSES"] >= 1, True)
+    check("and it is short", m["NEW_ORDER_MAX_MISSES"] <= 10, True)
+
+    saved = {k: m[k] for k in ("request_new_order", "read_deed", "stash_order",
+                               "log")}
+    try:
+        asked = []
+        m["request_new_order"] = lambda npc: asked.append(1) and None
+        m["read_deed"] = lambda deed: ({"resource": "x"}, 0, 1)
+        m["stash_order"] = lambda deed, bag: True
+        m["log"] = lambda *a, **k: None
+
+        tally = {"taken": 0, "misses": 0}
+        for _ in range(200):
+            check_once = m["collect_replacement"](None, None, tally)
+            check_once  # the return is False throughout; the count is the test
+        check("it gave up after the miss limit",
+              len(asked), m["NEW_ORDER_MAX_MISSES"])
+        check("nothing was collected", tally["taken"], 0)
+
+        # A miss in the MIDDLE of a good trip must not end the asking.
+        del asked[:]
+        results = [None, FakeItem("A Resource Order Deed", 1, m["DEED_ID"], 0,
+                                  serial=0x9100), None, None]
+        m["request_new_order"] = lambda npc: (
+            asked.append(1) or (results[len(asked) - 1]
+                                if len(asked) <= len(results) else None))
+        tally = {"taken": 0, "misses": 0}
+        for _ in range(200):
+            m["collect_replacement"](None, None, tally)
+        check("one that came back reset the run of misses",
+              tally["taken"], 1)
+        check("so it kept asking past the first miss",
+              len(asked) > m["NEW_ORDER_MAX_MISSES"], True)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_the_lap_cap_is_the_one_that_was_asked_for(m):
+    """200, and the pack has room to spare at that size.
+
+    The point of leaving headroom: every hand-in now collects a replacement, so
+    the deeds come back as fast as they go in. A lap run to the pack's edge
+    gains nothing and overflows if HANDIN_EXPANSION is even slightly low.
+    """
+    check("the cap", m["MAX_ORDERS_PER_RUN"], 200)
+
+    # The live pack: 500 slots, 63 carried.
+    free = 500 - 63 - m["PACK_ITEM_SAFETY"]
+    holds = int(free / (1.0 + m["HANDIN_EXPANSION"]))
+    check("a 500-slot pack would hold more than the cap",
+          holds >= m["MAX_ORDERS_PER_RUN"], True)
+    peak = 63 + m["MAX_ORDERS_PER_RUN"] * (1 + m["HANDIN_EXPANSION"])
+    check("so the peak of a full lap fits with room over", peak <= 500, True)
 
 
 def test_the_talk_entry_is_not_something_that_spends_gold(m):
@@ -3112,19 +3701,68 @@ def test_an_unreadable_pack_is_unknown_not_empty(m):
         m["Player"], m["Items"] = saved_p, saved_i
 
 
+def test_handin_growth_cannot_overflow_the_pack(m):
+    """Handing a deed in does not free its slot - it swaps the deed for a
+    replacement AND adds a reward, so the pack GROWS through the hand-in.
+
+    Measured in game 2026-10-29: ~400 deeds handed in returned ~400 new deeds
+    and close to 400 items. Capping on "deeds that fit" alone overflowed the
+    pack part-way through, and the book then silently stops handing deeds over.
+    """
+    saved_p, saved_i = m["Player"], m["Items"]
+    try:
+        # The real character: 500-slot pack, 63 items carried.
+        _with_pack(m, ["Contents: 63/500 items, 1/60000 stones"])
+        cap, why = m["orders_this_lap"]()
+
+        free = 500 - 63 - m["PACK_ITEM_SAFETY"]
+        check("free slots", free, 432)
+        holds = int(free / (1.0 + m["HANDIN_EXPANSION"]))
+        check("the pack would hold this many through a hand-in", holds, 216)
+        # Both are ceilings and the smaller wins. At MAX_ORDERS_PER_RUN 200
+        # the configured cap is the smaller, so the pack keeps slack on
+        # purpose - every hand-in now collects a replacement, so there is
+        # nothing to gain from running the pack to its edge.
+        check("the smaller ceiling is the one that applies",
+              cap, min(holds, m["MAX_ORDERS_PER_RUN"]))
+        check("and the pack is left with slack", cap <= holds, True)
+
+        # The whole point: the peak must still fit.
+        peak = 63 + cap + int(cap * m["HANDIN_EXPANSION"])
+        check("peak pack during hand-in stays under the limit",
+              peak <= 500 - m["PACK_ITEM_SAFETY"], True)
+
+        # The old behaviour - cap == free - would NOT have fit.
+        old_peak = 63 + free + int(free * m["HANDIN_EXPANSION"])
+        check("regression: capping on free slots alone overflowed",
+              old_peak > 500, True)
+
+        check("the reason mentions the hand-in", "hand-in" in why.lower(), True)
+    finally:
+        m["Player"], m["Items"] = saved_p, saved_i
+
+
 def test_the_smaller_ceiling_wins(m):
     saved_p, saved_i = m["Player"], m["Items"]
     try:
         # Nearly full: pack space binds, well under MAX_ORDERS_PER_RUN.
         _with_pack(m, ["Contents: 368/375 items, 1/60000 stones"])
         cap, why = m["orders_this_lap"]()
-        check("a nearly full pack caps the lap", cap, 375 - 368 - 5)
+        # 2 free slots do NOT mean 2 deeds: handing a deed in gives back a
+        # replacement AND a reward, so each one needs room for itself plus
+        # HANDIN_EXPANSION more. See the overflow test below.
+        free = 375 - 368 - 5
+        check("a nearly full pack caps the lap",
+              cap, int(free / (1.0 + m["HANDIN_EXPANSION"])))
         check("and names pack space as the reason", "pack" in why.lower(), True)
         check("the cap is under MAX_ORDERS_PER_RUN",
               cap < m["MAX_ORDERS_PER_RUN"], True)
 
         # Plenty of room: MAX_ORDERS_PER_RUN binds instead.
-        _with_pack(m, ["Contents: 12/375 items, 1/60000 stones"])
+        # The pack here must be bigger than MAX_ORDERS_PER_RUN or this stops
+        # testing the branch it is named for - a 375-slot pack cannot defer to
+        # a 400-order cap, because pack space binds first.
+        _with_pack(m, ["Contents: 12/900 items, 1/60000 stones"])
         cap, why = m["orders_this_lap"]()
         check("an empty pack defers to MAX_ORDERS_PER_RUN",
               cap, m["MAX_ORDERS_PER_RUN"])
@@ -3859,16 +4497,46 @@ def test_every_fill_in_the_script_goes_through_the_gate(m):
     check("and only when the entry IS a fill", "is_fill_entry(" in ctx, True)
     check("and records the fill afterwards", "note_fill(" in ctx, True)
 
-    dep = src[src.index("def deposit_new_orders("):
-              src.index("def visit_station(")]
+    # The book's button is pressed from ONE place, so the gate lives there.
+    # Two callers now put deeds into the book - depositing new orders and
+    # banking finished ones in fill-only - and a second copy of the press is
+    # exactly how one of them would end up ungated.
+    press = src[src.index("def press_book_fill("):
+                src.index("def deposit_new_orders(")]
     # Reported, never raised: a mutation that removes the gate must show as a
     # failed check, not a traceback that hides every check after it.
-    gated = "fill_gate(" in dep
+    gated = "fill_gate(" in press
     check("the book's button gates too", gated, True)
     check("before the press, not after",
-          gated and dep.index("fill_gate(") < dep.index("Gumps.SendAction("),
-          True)
-    check("and records it", "note_fill(" in dep, True)
+          gated and press.index("fill_gate(")
+          < press.index("Gumps.SendAction("), True)
+    check("and records it", "note_fill(" in press, True)
+
+    # And nothing else may press that button directly.
+    import ast
+    tree = ast.parse(src)
+    pressers = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for call in ast.walk(node):
+            if (isinstance(call, ast.Call)
+                    and "BOOK_FILL_BUTTON" in ast.dump(call)):
+                pressers.append(node.name)
+    check("only one function presses the book's fill button",
+          sorted(set(pressers)), ["press_book_fill"])
+
+    # Both ways of putting deeds in the book go through it.
+    users = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for call in ast.walk(node):
+            if (isinstance(call, ast.Call)
+                    and getattr(call.func, "id", None) == "press_book_fill"):
+                users.append(node.name)
+    check("and both callers use it", sorted(set(users)),
+          ["deposit_new_orders", "store_filled_orders"])
 
     # Every station declares which timer it spends.
     for station in m["STATIONS"]:
@@ -4908,6 +5576,2865 @@ def test_the_repeated_header_warning_is_said_once(m):
         for k, v in saved.items():
             m[k] = v
         m["_said_once"].clear()
+
+
+def test_the_pull_has_its_own_settle(m):
+    """Finished orders come out three presses at a time, so the general settle
+    is paid three times per deed.
+
+    Apply the Completed filter, press the row button, wait for the deed to land
+    - at SETTLE_MS that is 1.8s of pausing for one deed, and a lap can pull a
+    couple of hundred of them. The pull gets its own, shorter figure; nothing
+    else changes.
+    """
+    check("the pull's settle", m["COMPLETED_PULL_SETTLE_MS"], 500)
+    check("shorter than the general one",
+          m["COMPLETED_PULL_SETTLE_MS"] < m["SETTLE_MS"], True)
+    check("but not nothing", m["COMPLETED_PULL_SETTLE_MS"] >= 250, True)
+
+    try:
+        m["_pull_settle"][0] = None
+        check("outside the pull, the general settle",
+              m["settle_now"](), m["SETTLE_MS"])
+        m["_pull_settle"][0] = m["COMPLETED_PULL_SETTLE_MS"]
+        check("inside the pull, the pull's",
+              m["settle_now"](), m["COMPLETED_PULL_SETTLE_MS"])
+        # The knob's own comment promises this.
+        m["_pull_settle"][0] = 0
+        check("0 falls back to SETTLE_MS", m["settle_now"](), m["SETTLE_MS"])
+    finally:
+        m["_pull_settle"][0] = None
+
+    # Both presses have to read it, or the override is decoration.
+    import ast
+    with open(SCRIPT, "r", encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    bodies = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            bodies[node.name] = ast.dump(node)
+    for name in ("orders_action", "withdraw"):
+        check("%s waits settle_now()" % name,
+              "settle_now" in bodies.get(name, "MISSING"), True)
+        check("%s does not pause SETTLE_MS flat" % name,
+              "id='SETTLE_MS'" in bodies.get(name, "MISSING"), False)
+
+    # And it must not leak past one deed: every return in the pull is an early
+    # one, so only a finally can be trusted to put it back.
+    wrapper = None
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.FunctionDef)
+                and node.name == "pull_one_completed"):
+            wrapper = node
+            break
+    tries = [n for n in (wrapper.body if wrapper else []) if isinstance(n, ast.Try)]
+    check("the pull wraps the deed in a try", bool(tries), True)
+    check("with a finally that clears the settle",
+          bool(tries) and bool(tries[0].finalbody)
+          and "_pull_settle" in ast.dump(tries[0].finalbody[0]), True)
+
+
+def test_the_row_press_keeps_the_filter_in_its_own_box(m):
+    """A row press restates the filter like every other press, and it defaulted
+    to the NAME box.
+
+    Right for the filler, wrong for the finished-order pull: that pull filters
+    on the Completed column, so every withdrawal submitted "Yes" as a NAME
+    filter and threw the Completed filter away - which the next deed then had to
+    re-apply. A whole extra round trip per deed, and a filter silently swapped
+    for one that matches nothing.
+    """
+    seen = {}
+    saved = {k: m[k] for k in ("orders_action", "pack_serials", "log")}
+    try:
+        m["orders_action"] = lambda button, text=None, entry=None: (
+            seen.update(button=button, text=text, entry=entry) or True)
+        m["pack_serials"] = lambda: set()
+        m["log"] = lambda *a, **k: None
+        ids = m["orders_ids"]()
+        order = {"button": 99, "name": "x", "amount": 0,
+                 "term": m["COMPLETED_FILTER_TEXT"]}
+
+        m["withdraw"](order, m["COMPLETED_FILTER_TEXT"],
+                      ids["completed_field"])
+        check("the row press restates the filter", seen.get("text"),
+              m["COMPLETED_FILTER_TEXT"])
+        check("in the box it was filtered in", seen.get("entry"),
+              ids["completed_field"])
+        check("not the Name box",
+              seen.get("entry") == ids["item_field"], False)
+
+        seen.clear()
+        m["withdraw"]({"button": 99, "name": "x", "amount": 0,
+                       "term": "Iron Ingots"}, "Iron Ingots")
+        check("the filler is unchanged - no box means the Name box",
+              seen.get("entry"), None)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+    # The pull has to name the box; defaulting is what caused this.
+    import ast
+    with open(SCRIPT, "r", encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    pull = None
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.FunctionDef)
+                and node.name == "take_one_completed"):
+            pull = node
+            break
+    check("the pull exists", pull is not None, True)
+    named = False
+    for call in ast.walk(pull) if pull else []:
+        if (isinstance(call, ast.Call)
+                and getattr(call.func, "id", None) == "withdraw"):
+            named = (len(call.args) >= 3
+                     and "completed_field" in ast.dump(call.args[2]))
+            break
+    check("and names the Completed box on the row press", named, True)
+
+
+class SpokenEntry(object):
+    """One journal line, with the speaker's mobile on it."""
+
+    def __init__(self, text, serial=0, name=""):
+        self.Text = text
+        self.Serial = serial
+        self.Name = name
+        self.Timestamp = 1.0
+
+
+def test_fill_only_is_matched_on_the_whole_line(m):
+    """"fill only" and "fill all" are built from words that turn up constantly
+    around a bank. A substring test would fire on half of what is said, and the
+    consequence is a run that quietly stops cashing anything."""
+    saved = {k: m[k] for k in ("log", "Player")}
+    try:
+        m["log"] = lambda *a, **k: None
+        # A real Player: the generic stub answers every attribute with a
+        # function, and self-only matching reads Name and Serial off it.
+        class _Me(object):
+            Name = "Mr Gatherer"
+            Serial = 0x41414141
+        m["Player"] = _Me()
+        me = _Me.Serial
+
+        for text, want in (
+                ("fill only", True),
+                ("Fill Only", True),
+                ("fill only.", True),
+                ("only fill", True),
+                ("fill  only", True),
+                ("i will fill only the big ones", False),
+                ("fillonly", False),
+                ("fill", False),
+                ("", False),
+        ):
+            entry = SpokenEntry(text, serial=me)
+            check("%r sets fill only" % text,
+                  m["spoken_phrase"](entry, text, m["FILL_ONLY_PHRASES"]),
+                  want)
+
+        for text, want in (
+                ("normal fill", True),
+                ("fill all", True),
+                ("fill normal", True),
+                ("that is a normal fill rate", False),
+        ):
+            entry = SpokenEntry(text, serial=me)
+            check("%r clears it" % text,
+                  m["spoken_phrase"](entry, text, m["FILL_NORMAL_PHRASES"]),
+                  want)
+
+        # Said in a chat channel, by this character - the channel and the
+        # caller are stripped before matching.
+        entry = SpokenEntry("<Guild> Me: fill only", serial=me)
+        check("a chat line from this character still counts",
+              m["spoken_phrase"](entry, entry.Text, m["FILL_ONLY_PHRASES"]),
+              True)
+
+        # Somebody ELSE must not switch this character's run off.
+        other = SpokenEntry("fill only", serial=0x0BADF00D, name="Someone")
+        check("another character is ignored",
+              m["spoken_phrase"](other, "fill only", m["FILL_ONLY_PHRASES"]),
+              False)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_the_mode_starts_off_and_switches_both_ways(m):
+    """Razor keeps a script loaded between runs, so a mode left on from the
+    last one would still be on with nobody aware of it."""
+    saved = {k: m[k] for k in ("log",)}
+    try:
+        m["log"] = lambda *a, **k: None
+        m["_fill_only"][0] = False
+
+        check("off to begin with", m["fill_only"](), False)
+        check("switching it on is a change", m["set_fill_only"](True), True)
+        check("and it is on", m["fill_only"](), True)
+        check("saying it twice changes nothing",
+              m["set_fill_only"](True), False)
+        check("switching it back is a change", m["set_fill_only"](False), True)
+        check("and it is off", m["fill_only"](), False)
+
+        # The config switch disables the whole thing, whatever the flag says.
+        m["_fill_only"][0] = True
+        saved_cfg = m["FILL_ONLY_ENABLED"]
+        try:
+            m["FILL_ONLY_ENABLED"] = False
+            check("switched off by config, the mode cannot apply",
+                  m["fill_only"](), False)
+        finally:
+            m["FILL_ONLY_ENABLED"] = saved_cfg
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_fill_only"][0] = False
+
+
+def test_fill_only_banks_instead_of_handing_in(m):
+    """The whole point. A lap in this mode must not reach hand_in, and must
+    reach store_filled_orders - and it must not make the deposit stops, which
+    exist to unload rewards there are none of."""
+    import ast
+    with open(SCRIPT, encoding="utf-8") as fh:
+        src = fh.read()
+    tree = ast.parse(src)
+
+    lap = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "run_lap":
+            lap = node
+    check("run_lap exists", lap is not None, True)
+    if lap is None:
+        return
+
+    # The branch must be the thing that decides, and it must return before
+    # the hand-in - not merely skip a line of it.
+    branch = None
+    for node in ast.walk(lap):
+        if (isinstance(node, ast.If)
+                and "fill_only" in ast.dump(node.test)):
+            branch = node
+    check("a fill-only branch decides the end of the lap", branch is not None,
+          True)
+    if branch is None:
+        return
+
+    inner = ast.dump(ast.Module(body=branch.body, type_ignores=[]))
+    check("it banks the deeds", "store_filled_orders" in inner, True)
+    check("it does not hand them in", "hand_in" in inner, False)
+    check("and makes no deposit stop", "visit_station" in inner, False)
+    check("it returns, rather than falling through to the hand-in",
+          any(isinstance(n, ast.Return) for n in ast.walk(branch)), True)
+
+    # Startup must respect it too: those deeds are the stock the mode exists
+    # to build, so cashing them is the one thing it must not do.
+    main = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "main":
+            main = node
+    guarded = False
+    for node in ast.walk(main):
+        if (isinstance(node, ast.If) and "fill_only" in ast.dump(node.test)
+                and "startup_handin" in ast.dump(node)):
+            guarded = True
+    check("the startup hand-in is skipped in fill-only", guarded, True)
+
+    # And the listening window has to come BEFORE it, or there is nothing to
+    # say "fill only" to.
+    listens = [n.lineno for n in ast.walk(main) if isinstance(n, ast.Call)
+               and getattr(n.func, "id", None) == "listen_for_fill_only"]
+    handins = [n.lineno for n in ast.walk(main) if isinstance(n, ast.Call)
+               and getattr(n.func, "id", None) == "startup_handin"]
+    check("the window is opened once", len(listens), 1)
+    check("before the startup hand-in",
+          bool(listens) and bool(handins) and listens[0] < handins[0], True)
+
+
+def test_a_command_is_not_lost_to_the_journal_being_cleared(m):
+    """Journal.Clear() wipes the buffer outright and runs once per deed. A
+    "fill only" said while filling is in progress would be erased before any
+    reader saw it, so the buffer is drained first."""
+    import ast
+    with open(SCRIPT, encoding="utf-8") as fh:
+        src = ast.parse(fh.read())
+
+    for node in ast.walk(src):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        body = list(ast.walk(node))
+        clears = [n for n in body if isinstance(n, ast.Call)
+                  and "Clear" in ast.dump(n) and "Journal" in ast.dump(n)]
+        if not clears:
+            continue
+        scans = [n.lineno for n in body if isinstance(n, ast.Call)
+                 and getattr(n.func, "id", None) == "scan_journal"]
+        for clear in clears:
+            # Only the fill loop matters - the travel one runs where nothing
+            # is being read for commands - but a scan before either is right.
+            if node.name == "fill_one_order" or node.name == "fill_deed":
+                check("%s drains the journal before clearing it" % node.name,
+                      any(line < clear.lineno for line in scans), True)
+
+
+def test_banking_verifies_by_result_like_the_deposit_does(m):
+    """The book's button is rate-limited and a refused press is SILENT - it
+    takes the click and moves nothing. Counting is the only way to tell a
+    press that worked from one that did not."""
+    with open(SCRIPT, encoding="utf-8") as fh:
+        src = fh.read()
+    bank = src[src.index("def store_filled_orders("):
+               src.index("def press_book_fill(")]
+    check("it counts what is still held", "def still_held(" in bank, True)
+    check("and loops on it", "while attempts <" in bank, True)
+    check("bounded by FILL_RETRIES", "FILL_RETRIES" in bank, True)
+    check("it counts FINISHED deeds, not unfilled ones",
+          "deed_is_complete(d)" in bank, True)
+    check("a refusal is waited out, not retried blindly",
+          "_fill_wait" in bank, True)
+    # The one way this mode can surprise you, so it has to be said plainly.
+    # Searched in the SOURCE, so it has to be a run of text that is not
+    # split across a line break by the formatter.
+    check("deeds that would not go in are reported, not dropped",
+          "would NOT go into the book" in bank, True)
+    check("and the message says they are not lost",
+          "not lost" in bank, True)
+
+
+def test_fill_only_leaves_the_finished_orders_in_the_book(m):
+    """"I told it to fill only and it started pulling completed orders."
+
+    It did, every lap. The mode skipped the hand-in and banked what it filled,
+    but nothing stopped the pull - so the lap took the finished deeds out of
+    the book and store_filled_orders put the same deeds straight back into it.
+    A round trip to nowhere, and an expensive one: the pull is bounded by pack
+    space and finished orders outrank filling, so a book with a backlog in it
+    spent the whole lap's budget and filled nothing new either.
+
+    "fill and store only" - so while the mode is on the Completed side of the
+    book is not touched at all, not even the filter press that reads it. This
+    calls the real function and insists the book is never so much as opened.
+    """
+    saved = {k: m[k] for k in ("log", "has_gump", "open_book", "orders_gump",
+                               "pull_ceiling", "pull_one_completed",
+                               "parse_header", "gump_lines")}
+    asked = {"n": 0}
+    try:
+        m["log"] = lambda *a, **k: None
+        m["orders_gump"] = lambda: 0x1
+        m["gump_lines"] = lambda gid, data_only=False: []
+        m["parse_header"] = lambda strings: {"displayed": 40}
+        m["pull_ceiling"] = lambda: (10, "ten")
+        m["pull_one_completed"] = lambda filtered=False, verify=True: (
+            FakeItem("an order", 1), "ok")
+
+        def touched(*a, **k):
+            asked["n"] += 1
+            return False
+        m["has_gump"] = touched
+        m["open_book"] = touched
+
+        m["_fill_only"][0] = True
+        check("nothing is pulled in fill only",
+              m["pull_completed_orders"](), [])
+        check("and the book is not even opened to look at", asked["n"], 0)
+
+        # The gate is the MODE, not a pull that quietly stopped working.
+        m["_fill_only"][0] = False
+        m["pull_completed_orders"]()
+        check("an ordinary run still goes to the book", asked["n"] >= 1, True)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_fill_only"][0] = False
+
+
+def test_a_word_said_during_the_pull_stops_it(m):
+    """The pull was the one long phase that never read the journal.
+
+    The filling drains the buffer once per deed, and the startup window exists
+    so the mode can be set before the first hand-in - but a pull with a backlog
+    behind it runs for a whole pack of withdrawals, and "fill only" said into
+    the middle of that was not heard until it had finished doing the one thing
+    the mode forbids. Whatever came out before the word is not lost; it goes
+    into the book with everything else the lap finishes.
+    """
+    saved = {k: m[k] for k in ("log", "has_gump", "open_book", "orders_gump",
+                               "pull_ceiling", "pull_one_completed",
+                               "parse_header", "gump_lines", "scan_journal")}
+    try:
+        m["log"] = lambda *a, **k: None
+        m["orders_gump"] = lambda: 0x1
+        m["gump_lines"] = lambda gid, data_only=False: []
+        m["parse_header"] = lambda strings: {"displayed": 40}
+        m["has_gump"] = lambda gid: True
+        m["open_book"] = lambda: True
+        m["pull_ceiling"] = lambda: (20, "twenty")
+
+        taken = {"n": 0}
+
+        def one(filtered=False, verify=True):
+            taken["n"] += 1
+            return (FakeItem("an order", 1, 0x14EF, 0, 0x900 + taken["n"]),
+                    "ok")
+        m["pull_one_completed"] = one
+
+        # The word arrives while the third deed is being reached for.
+        heard = {"n": 0}
+
+        def listen():
+            heard["n"] += 1
+            if heard["n"] > 2:
+                m["_fill_only"][0] = True
+            return False
+        m["scan_journal"] = listen
+
+        m["_fill_only"][0] = False
+        pulled = m["pull_completed_orders"]()
+        check("the pull stops on the word", len(pulled), 2)
+        check("rather than spending the whole budget", taken["n"], 2)
+        check("the journal is read once per deed", heard["n"], 3)
+        check("and the two already out are kept, not dropped",
+              all(d is not None for d in pulled), True)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_fill_only"][0] = False
+
+
+# ---------------------------------------------------------------------------
+# Finished orders - one filter, then a sweep off the top
+# ---------------------------------------------------------------------------
+
+# A page of the Completed = Yes list WITH NO FLAG ON ANY ROW. This is not a
+# hypothetical: Razor drops empty strings from a gump's table without leaving a
+# gap, so the Completed cell is exactly the cell that can fail to arrive - it
+# is last in the row - and the old pull read it off each row and skipped any
+# row that did not say "yes". A book full of finished orders then handed over
+# nothing and reported none left.
+FINISHED_PAGE_NO_FLAGS = [
+    "Resource Orders", "Contents: 8658/100000", "Displayed: 2",
+    "Name", "Amt To Gather", "Amt Gathered", "Value Per", "Completed",
+    "Iron Ingots", "155", "155", "400",
+    "Copper Ingots", "156", "156", "400",
+    "Previous Page", "Next Page", "(1/1)", "Add", "Purge",
+]
+
+# The same page as the book draws it when every string does arrive.
+FINISHED_PAGE_WITH_FLAGS = [
+    "Resource Orders", "Contents: 8658/100000", "Displayed: 2",
+    "Name", "Amt To Gather", "Amt Gathered", "Value Per", "Completed",
+    "Iron Ingots", "155", "155", "400", "Yes",
+    "Copper Ingots", "156", "156", "400", "Yes",
+    "Previous Page", "Next Page", "(1/1)", "Add", "Purge",
+]
+
+FINISHED_LAYOUT = (
+    "{ page 0 }{ resizepic 0 0 9270 600 530 }"
+    "{ button 20 93 1209 1209 1 0 100 }"
+    "{ button 20 113 1209 1209 1 0 101 }"
+)
+
+
+# The same two-row page drawn with a button the parse cannot account for. The
+# count check is what must notice.
+FINISHED_LAYOUT_EXTRA_BUTTON = (
+    "{ page 0 }{ resizepic 0 0 9270 600 530 }"
+    "{ button 20 93 1209 1209 1 0 100 }"
+    "{ button 20 113 1209 1209 1 0 101 }"
+    "{ button 20 133 1209 1209 1 0 102 }"
+)
+
+
+def _tried(call, *args, **kw):
+    """Call a draw that is EXPECTED to fail, and report rather than raise.
+
+    Every draw in the never-break test is one the recorder refuses, so a
+    mutation that stops status_draw catching would raise straight through the
+    test and take the suite with it. An errored mutation proves nothing about
+    the guard it was meant to break, so the exception is turned into a value
+    the check can print.
+    """
+    try:
+        return call(*args, **kw)
+    except Exception as err:                # noqa - the point of the helper
+        return "raised %r" % (err,)
+
+
+def _at(seq, index, missing="<not reached>"):
+    """seq[index], or a sentinel. Negative indexes included.
+
+    A mutation that makes a run stop early must FAIL with its own sentence
+    printed beside it, not raise IndexError and take every check after it down
+    - an errored mutation proves nothing about the test that was meant to catch
+    it. Three of them did exactly that, and the third was seq[-1] on an empty
+    list, which the length test here did not cover.
+    """
+    return seq[index] if -len(seq) <= index < len(seq) else missing
+
+
+def _sweep_world(m, page, complete=True):
+    """Stub the order list down to one readable page. Returns (saved, log)."""
+    keys = ("log", "orders_gump", "gump_lines", "raw_layout", "press_orders",
+            "rewind_to_first_page", "withdraw", "deed_is_complete",
+            "read_deed")
+    saved = {k: m[k] for k in keys}
+    record = {"pressed": [], "took": [], "said": []}
+    m["log"] = lambda text, hue=None: record["said"].append(text)
+    m["orders_gump"] = lambda: 0x1
+    m["gump_lines"] = lambda gid, data_only=False: page
+    m["raw_layout"] = lambda gid: FINISHED_LAYOUT
+    m["press_orders"] = lambda button, filter_text=None, entry=None, what="": (
+        record["pressed"].append(button) or True)
+    m["rewind_to_first_page"] = lambda filter_text, entry=None: (
+        record["pressed"].append("rewind") or True)
+    m["withdraw"] = lambda order, filter_text, entry=None: (
+        record["took"].append(order["button"])
+        or FakeItem("a deed", 1, 0x14EF, 0, 0x900 + len(record["took"])))
+    m["deed_is_complete"] = lambda item: complete
+    m["read_deed"] = lambda item: ({}, 0, 155)
+    return saved, record
+
+
+def test_the_sweep_filters_once_not_once_per_deed(m):
+    """Two round trips per deed, spent arriving where the list already was.
+
+    A row press restates the filter in its own box - that is what the `entry`
+    argument on withdraw is for - so the Completed filter SURVIVES a
+    withdrawal. And withdrawing a row takes it off the list, so page 1 stays
+    page 1 with the next finished order now at the top. Re-filtering and
+    rewinding per deed bought nothing and cost two presses and two settles,
+    which is the bulk of the time a backlog takes to clear.
+    """
+    saved, record = _sweep_world(m, FINISHED_PAGE_NO_FLAGS)
+    try:
+        deed, outcome = m["take_one_completed"](filtered=True)
+        check("a deed still comes out", outcome, "took")
+        # COPIES. check() keeps a reference, and both of these lists are
+        # cleared and reused below - so a reference would print the second
+        # case's contents beside the first case's verdict.
+        check("the top row was the one pressed", list(record["took"]), [100])
+        check("and no filter or rewind was spent",
+              list(record["pressed"]), [])
+
+        record["pressed"][:] = []
+        record["took"][:] = []
+        m["take_one_completed"](filtered=False)
+        ids = m["orders_ids"]()
+        check("the first deed of a sweep does filter",
+              ids["completed_filter"] in record["pressed"], True)
+        check("and does rewind to page 1", "rewind" in record["pressed"], True)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_no_row_is_re_checked_for_completed(m):
+    """THE BUG, as reported: "it should not go through each item to check for
+    completed ... just pull until completed shows no more."
+
+    The list is filtered to Completed = Yes, so every row on it IS a finished
+    order. Reading each row's own Completed cell on top of that added nothing
+    and could only subtract: the cell is the last string in the row, Razor
+    drops empty strings from the table without leaving a gap, and a row that
+    arrived without its flag read as None - which `is not True` skipped.
+    """
+    rows = m["parse_rows_detailed"](FINISHED_PAGE_NO_FLAGS)
+    check("the fixture is the row that has no flag",
+          [r["completed"] for r in rows], [None, None])
+    check("two rows all the same", len(rows), 2)
+
+    saved, record = _sweep_world(m, FINISHED_PAGE_NO_FLAGS)
+    try:
+        deed, outcome = m["take_one_completed"](filtered=True)
+        check("a flagless row is taken anyway", outcome, "took")
+        check("and it is the top one", list(record["took"]), [100])
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+    # And the ordinary page is unchanged by any of this.
+    saved, record = _sweep_world(m, FINISHED_PAGE_WITH_FLAGS)
+    try:
+        check("the flagged page works the same",
+              m["take_one_completed"](filtered=True)[1], "took")
+        check("same row", list(record["took"]), [100])
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+    # The row's Completed cell must not be consulted at all - a skip hidden in
+    # there is the whole failure, and it is cheap enough to pin by name.
+    with open(SCRIPT, "r", encoding="utf-8") as fh:
+        src = fh.read()
+    body = src[src.index("def take_one_completed("):
+               src.index("def pull_completed_orders(")]
+    check("no per-row completed test survives in the sweep",
+          'row.get("completed")' in body, False)
+
+
+
+def test_a_page_whose_rows_and_buttons_disagree_is_not_pressed(m):
+    """The count check is load-bearing in a way it was not before.
+
+    The sweep takes the TOP ROW ON SIGHT - no row's Completed cell is read, so
+    nothing else can notice that rows[0] and buttons[0] have drifted apart.
+    Three buttons against two parsed rows means one row on that page did not
+    come through, and pressing button 100 for it would withdraw somebody
+    else's order. The page is thrown away instead and the sweep says why.
+    """
+    saved, record = _sweep_world(m, FINISHED_PAGE_WITH_FLAGS)
+    try:
+        m["raw_layout"] = lambda gid: FINISHED_LAYOUT_EXTRA_BUTTON
+        deed, outcome = m["take_one_completed"](filtered=True)
+        check("nothing is withdrawn", list(record["took"]), [])
+        check("and no deed is claimed", deed, None)
+        check("the sweep reports the page as empty, not as a deed",
+              outcome, "none")
+        check("saying how far apart they are",
+              any("2 rows but 3 buttons" in s for s in record["said"]), True)
+        check("and that it would rather skip it",
+              any("risk pressing the wrong one" in s
+                  for s in record["said"]), True)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+def test_finished_orders_are_not_rationed_by_the_fill_cap(m):
+    """"it should pull no matter how many of each type until it exhausts the
+    completed orders, those should not follow the ... rule."
+
+    MAX_ORDERS_PER_RUN and MAX_ORDERS_PER_RESOURCE ration FILLING, and for a
+    reason: a fill spends resources and costs a withdraw, a fill and a verify
+    each, so a lap is capped to keep the rotation moving across RESOURCES. A
+    finished order spends nothing - it is already paid for - so the only thing
+    that may stop the pull is the pack.
+    """
+    saved = {k: m[k] for k in ("pack_headroom",)}
+    try:
+        m["pack_headroom"] = lambda: 1000
+        room, why = m["pull_ceiling"]()
+        check("the pack decides, after hand-in growth",
+              room, int(1000 / (1.0 + m["HANDIN_EXPANSION"])))
+        check("which is well past the fill cap",
+              room > m["MAX_ORDERS_PER_RUN"], True)
+        check("and it says why", "does NOT bound" in why, True)
+
+        m["pack_headroom"] = lambda: None
+        room, why = m["pull_ceiling"]()
+        check("an unreadable pack falls back to the fill cap",
+              room, m["MAX_ORDERS_PER_RUN"])
+        check("and says that too", "UNKNOWN" in why, True)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def _count_verifies(m, every, ceiling, deeds):
+    """Run the pull with a stubbed deed source. Returns the calls it made."""
+    keys = ("log", "has_gump", "open_book", "orders_gump", "pull_ceiling",
+            "pull_one_completed", "parse_header", "gump_lines",
+            "scan_journal", "COMPLETED_VERIFY_EVERY")
+    saved = {k: m[k] for k in keys}
+    calls = []
+    try:
+        m["log"] = lambda *a, **k: None
+        m["orders_gump"] = lambda: 0x1
+        m["gump_lines"] = lambda gid, data_only=False: []
+        m["parse_header"] = lambda strings: {"displayed": 40}
+        m["has_gump"] = lambda gid: True
+        m["open_book"] = lambda: True
+        m["scan_journal"] = lambda: False
+        m["pull_ceiling"] = lambda: (ceiling, "room")
+        m["COMPLETED_VERIFY_EVERY"] = every
+
+        def one(filtered=False, verify=True):
+            calls.append({"filtered": filtered, "verify": verify})
+            if len(calls) > deeds:
+                return None, "none"
+            return (FakeItem("an order", 1, 0x14EF, 0, 0xA00 + len(calls)),
+                    "took")
+        m["pull_one_completed"] = one
+        m["_fill_only"][0] = False
+        m["pull_completed_orders"]()
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_fill_only"][0] = False
+    return calls
+
+
+def test_the_first_deed_of_a_sweep_is_always_read(m):
+    """Trusting the filter needs ONE thing checked: that the filter was
+    honoured. The deed's own tooltip is the only thing that can say so, and the
+    first one out of a sweep says it as well as the fortieth.
+
+    COMPLETED_VERIFY_EVERY then adds one in every N after it, so a list that
+    goes wrong half way through is still caught - within N deeds instead of
+    never. Nothing is risked in between: hand_in gives up a deed only if
+    deed_is_complete says so, so an unfinished one taken by mistake rides home
+    and goes back into the book.
+    """
+    calls = _count_verifies(m, every=3, ceiling=8, deeds=7)
+    check("the first deed is read",
+          _at(calls, 0, {}).get("verify", "<not reached>"), True)
+    check("the next two are trusted",
+          [c["verify"] for c in calls[1:3]], [False, False])
+    check("then one in three", [c["verify"] for c in calls[:7]],
+          [True, False, False, True, False, False, True])
+
+    check("the first press carries the filter",
+          _at(calls, 0, {}).get("filtered", "<not reached>"), False)
+    check("and every one after it does not",
+          [c["filtered"] for c in calls[1:4]], [True, True, True])
+
+    calls = _count_verifies(m, every=0, ceiling=5, deeds=4)
+    check("0 reads the first and no other",
+          [c["verify"] for c in calls[:4]], [True, False, False, False])
+
+    calls = _count_verifies(m, every=1, ceiling=4, deeds=3)
+    check("1 reads every one, which is what it used to do",
+          [c["verify"] for c in calls[:3]], [True, True, True])
+
+    check("the setting ships at something cheap but not never",
+          m["COMPLETED_VERIFY_EVERY"] > 1, True)
+
+
+def test_a_deed_that_comes_out_unfinished_stops_the_sweep(m):
+    """The filter is trusted, so the deed is the proof - and a deed that says
+    it is not finished means the list is not the list we think it is. Stop
+    there rather than empty the book into the pack.
+    """
+    saved, record = _sweep_world(m, FINISHED_PAGE_WITH_FLAGS, complete=False)
+    try:
+        deed, outcome = m["take_one_completed"](filtered=True, verify=True)
+        check("the sweep stops", outcome, "stop")
+        check("and hands back nothing", deed, None)
+        check("saying the filter is not being honoured",
+              any("not being honoured" in s for s in record["said"]), True)
+        check("the deed is still in the pack, and it says so",
+              any("in your pack" in s for s in record["said"]), True)
+
+        record["said"][:] = []
+        deed, outcome = m["take_one_completed"](filtered=True, verify=False)
+        check("an unverified deed is trusted - the hand-in is the net",
+              outcome, "took")
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def _drive_sweep(m, outcomes, ceiling=20):
+    """Run the pull against a scripted list of "took"/"none". Returns the
+    `filtered` flag the pull passed on each call."""
+    keys = ("log", "has_gump", "open_book", "orders_gump", "pull_ceiling",
+            "pull_one_completed", "parse_header", "gump_lines", "scan_journal")
+    saved = {k: m[k] for k in keys}
+    calls = []
+    pulled = []
+    try:
+        m["log"] = lambda *a, **k: None
+        m["orders_gump"] = lambda: 0x1
+        m["gump_lines"] = lambda gid, data_only=False: []
+        m["parse_header"] = lambda strings: {"displayed": 40}
+        m["has_gump"] = lambda gid: True
+        m["open_book"] = lambda: True
+        m["scan_journal"] = lambda: False
+        m["pull_ceiling"] = lambda: (ceiling, "room")
+
+        def one(filtered=False, verify=True):
+            calls.append(filtered)
+            want = outcomes[len(calls) - 1] if len(calls) <= len(outcomes) \
+                else "none"
+            if want == "took":
+                return (FakeItem("an order", 1, 0x14EF, 0,
+                                 0xB00 + len(calls)), "took")
+            return None, want
+        m["pull_one_completed"] = one
+        m["_fill_only"][0] = False
+        pulled = m["pull_completed_orders"]()
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_fill_only"][0] = False
+    return calls, pulled
+
+
+def test_the_sweep_runs_until_no_more_are_listed(m):
+    """"it needs to sweep until no more are listed, not just once."
+
+    An empty read is never believed on its own. A page whose rows and buttons
+    disagree is skipped FORWARD, so the sweep can be sitting past page 1 with
+    rows still behind it - a filter press puts the list back at the top, and
+    only an empty list read from THERE ends it.
+
+    The part that was "just once" was that confirmation: the flag was spent for
+    the whole pull. Every deed restores it now, so deed / empty / deed / empty
+    keeps going, and what stops the sweep is the pack or a genuinely empty
+    freshly-filtered list - nothing else.
+    """
+    # Empty on the second look, confirmed from the top, done.
+    calls, pulled = _drive_sweep(m, ["took"])
+    check("the deed is kept", len(pulled), 1)
+    check("the empty read is confirmed, not believed", len(calls), 3)
+    check("by a fresh filter from page 1", _at(calls, 2), False)
+
+    # THE REGRESSION: a second deed, a second empty, a second confirmation.
+    calls, pulled = _drive_sweep(m, ["took", "none", "took"])
+    check("both deeds are kept", len(pulled), 2)
+    check("the look comes back after every deed", len(calls), 5)
+    check("and it is a fresh filter each time",
+          [_at(calls, 0), _at(calls, 2), _at(calls, 4)],
+          [False, False, False])
+    check("while the deeds themselves ride the filter already on the list",
+          [_at(calls, 1), _at(calls, 3)], [True, True])
+
+    # And a book that is empty from the first press costs ONE look, not two:
+    # nothing has been taken, so there is no page drift to undo.
+    calls, pulled = _drive_sweep(m, ["none"])
+    check("an empty book is read once", len(calls), 1)
+    check("and nothing comes back", pulled, [])
+
+    # It cannot spin: the pack is the ceiling, and a sweep that keeps finding
+    # deeds stops there rather than running forever.
+    calls, pulled = _drive_sweep(m, ["took"] * 50, ceiling=4)
+    check("the pack is what stops a full book", len(pulled), 4)
+    check("and no call is made past it", len(calls), 4)
+
+
+# ---------------------------------------------------------------------------
+# The status window
+# ---------------------------------------------------------------------------
+
+class GumpData(object):
+    def __init__(self):
+        self.gumpDefinition = ""
+        self.gumpStrings = []
+        self.buttonid = 0
+
+
+class StatusGumps(object):
+    """Records the window instead of drawing it.
+
+    Anything the window does not use answers like the generic stub, because
+    the module's `Gumps` is also how the order book is read and a test that
+    swapped it for something stricter would break on the first unrelated call.
+    """
+
+    def __init__(self, raise_on=None):
+        self.calls = []
+        self.sent = []
+        self.closed = []
+        self.raise_on = raise_on          # "create" or "send"
+
+    def CreateGump(self, movable=True, closable=True, disposable=True,
+                   resizeable=True):
+        if self.raise_on == "create":
+            raise RuntimeError("no gump for you")
+        self.calls = []
+        return GumpData()
+
+    def _rec(self, name, args):
+        self.calls.append((name,) + tuple(args))
+
+    def AddPage(self, gd, page):
+        self._rec("page", (page,))
+
+    def AddBackground(self, gd, x, y, w, h, gid):
+        self._rec("bg", (x, y, w, h, gid))
+
+    def AddAlphaRegion(self, gd, x, y, w, h):
+        self._rec("alpha", (x, y, w, h))
+
+    def AddLabel(self, gd, x, y, hue, text):
+        self._rec("label", (x, y, hue, text))
+
+    def AddLabelCropped(self, gd, x, y, w, h, hue, text):
+        self._rec("cropped", (x, y, w, h, hue, text))
+
+    def AddImageTiled(self, gd, x, y, w, h, gid):
+        self._rec("tiled", (x, y, w, h, gid))
+
+    def SendGump(self, gid, serial, x, y, definition, strings):
+        if self.raise_on == "send":
+            raise RuntimeError("the client said no")
+        self.sent.append((gid, list(self.calls)))
+
+    def CloseGump(self, gid):
+        self.closed.append(gid)
+
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+    # -- what the tests ask ------------------------------------------------
+    def texts(self, which=-1):
+        return [str(c[-1]) for c in self.sent[which][1]
+                if c[0] in ("label", "cropped")]
+
+    def said(self, which=-1):
+        return " | ".join(self.texts(which))
+
+    def extent(self, which=-1, char_width=9):
+        """(leftmost, rightmost) pixel any drawn element reaches."""
+        left, right = 10 ** 6, -10 ** 6
+        for call in self.sent[which][1]:
+            kind = call[0]
+            if kind in ("bg", "alpha", "page"):
+                continue                 # the window itself
+            x = call[1]
+            if kind == "label":
+                width = len(str(call[4])) * char_width
+            elif kind in ("cropped", "tiled"):
+                width = call[3]
+            else:
+                width = 0
+            left = min(left, x)
+            right = max(right, x + width)
+        return left, right
+
+    def bottom(self, which=-1):
+        """(lowest drawn pixel, the background's own height)."""
+        low = 0
+        tall = 0
+        for call in self.sent[which][1]:
+            if call[0] == "bg":
+                tall = call[4]
+            elif call[0] in ("label", "cropped", "tiled"):
+                low = max(low, call[2] + 20)
+        return low, tall
+
+
+class SpyMisc(object):
+    """Keeps what reached the message area."""
+
+    def __init__(self):
+        self.said = []
+
+    def SendMessage(self, text, hue=0, unicode_=False):
+        self.said.append((str(text), hue))
+
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+class StubMe(object):
+    Name = "Mr Gatherer"
+    Serial = 0x41414141
+    # None is a backpack pack_item_count is written to handle - it answers
+    # (0, 0) and the caller falls back. Without the attribute at all, anything
+    # that reads the pack raises instead, and a mutation that reaches the pack
+    # by accident then ERRORS rather than failing by name.
+    Backpack = None
+
+
+def _window(m, gumps=None):
+    """Swap in a recorder, a spy on the message area and known settings."""
+    keys = ("Gumps", "Player", "Misc", "JOURNAL_QUIET", "STATUS_GUMP_ENABLED",
+            "STATUS_REDRAW_MS")
+    saved = dict((k, m[k]) for k in keys)
+    gumps = gumps if gumps is not None else StatusGumps()
+    misc = SpyMisc()
+    m["Gumps"] = gumps
+    m["Misc"] = misc
+    m["Player"] = StubMe()
+    m["JOURNAL_QUIET"] = True
+    m["STATUS_GUMP_ENABLED"] = True
+    m["STATUS_REDRAW_MS"] = 0
+    m["_status"]["on"] = True
+    m["_status"]["started"] = 0.0
+    # A CLEAN SLATE. The pulled count runs across a whole lap now - a lap can
+    # sweep several packs' worth - so a test that did not zero it would
+    # inherit whatever the test before it left in there.
+    for field, zero in (("pulled", 0), ("filled", 0), ("withdrawn", 0),
+                        ("handed", 0), ("cap", 0), ("lap", 0),
+                        ("detail", ""), ("listed", None)):
+        m["_status"][field] = zero
+    m["_status_drawn"][0] = 0.0
+    m["_ticker"][:] = []
+    m["_said_once"].clear()
+    return saved, gumps, misc
+
+
+def _restore(m, saved):
+    """Put everything back, and leave the window OFF.
+
+    Off is the harness default - see load(). Handing it back ON left every
+    test that ran afterwards drawing into the stub Gumps, whose CreateGump
+    answers None, and relying on status_draw's catch to swallow that. Which is
+    the accidental dependency the default exists to remove.
+    """
+    for k, v in saved.items():
+        m[k] = v
+    m["_status"]["on"] = False
+    m["_status"]["stock"] = []
+    m["_status"]["listed"] = None
+    m["_ticker"][:] = []
+    m["_said_once"].clear()
+    m["_fill_only"][0] = False
+
+
+def test_a_window_that_cannot_be_drawn_turns_itself_off(m):
+    """THE ONE THAT MATTERS. The window is cosmetic and the messages it
+    replaces are not: a draw that throws must not stop the run, and it must
+    not leave a run that has gone quiet with nowhere to say anything.
+
+    So a failed draw turns the window off, says so once, and `status_on()`
+    going False is what puts every routine line back in the message area.
+    """
+    saved, gumps, misc = _window(m, StatusGumps(raise_on="send"))
+    try:
+        # EVERY draw in this test goes through _tried: they are all draws
+        # the recorder refuses, and a mutation that stops status_draw catching
+        # must fail here rather than raise through the suite.
+        check("the draw reports failure rather than raising",
+              _tried(m["status_phase"], "filling", "Iron Ingots"), False)
+        check("the window is off", m["status_on"](), False)
+        check("and it said why, once",
+              len([t for t, h in misc.said if "could not be drawn" in t]), 1)
+
+        before = len(misc.said)
+        m["log"]("counting the chest")
+        check("the routine lines are back in the message area",
+              len(misc.said), before + 1)
+
+        # A second failure says nothing more - say_once, not a line per draw.
+        m["_status"]["on"] = True
+        _tried(m["status_phase"], "filling", "Copper Ingots")
+        check("and it does not repeat itself",
+              len([t for t, h in misc.said if "could not be drawn" in t]), 1)
+    finally:
+        _restore(m, saved)
+
+    # The same for a window that cannot even be created.
+    saved, gumps, misc = _window(m, StatusGumps(raise_on="create"))
+    try:
+        check("a window that cannot be created is the same story",
+              _tried(m["status_draw"], force=True), False)
+        check("and the run is still going", m["status_on"](), False)
+    finally:
+        _restore(m, saved)
+
+
+def test_routine_lines_go_to_the_window_and_warnings_still_shout(m):
+    """The spam, and the half of it that must stay.
+
+    "just a status so we can clear up all the spam" - the running commentary
+    goes in the window. A refusal, a chest that will not report, a stop: those
+    print whatever the setting says, because they are the lines that need an
+    answer.
+    """
+    saved, gumps, misc = _window(m)
+    try:
+        m["log"]("counting the chest")
+        check("a routine line does not print", [t for t, h in misc.said], [])
+        check("but it is kept for the window",
+              [t for t, h in m["_ticker"]], ["counting the chest"])
+
+        m["log"]("chest 0x1 did not report its contents.", m["HUE_WARN"])
+        check("a warning always prints", len(misc.said), 1)
+        m["log"]("stopping before anything else is pressed.", m["HUE_BAD"])
+        check("so does an error", len(misc.said), 2)
+
+        m["JOURNAL_QUIET"] = False
+        m["log"]("counting the chest")
+        check("with quiet off, everything prints", len(misc.said), 3)
+
+        m["JOURNAL_QUIET"] = True
+        m["_status"]["on"] = False
+        m["log"]("counting the chest")
+        check("and a run with no window is never silent", len(misc.said), 4)
+
+        # The ticker is a ring, not a transcript.
+        m["_status"]["on"] = True
+        m["_ticker"][:] = []
+        for n in range(m["STATUS_TICKER_LINES"] + 6):
+            m["log"]("line %d" % n)
+        check("the ticker keeps only the last few",
+              len(m["_ticker"]), m["STATUS_TICKER_LINES"])
+        check("and they are the LAST few",
+              m["_ticker"][-1][0],
+              "line %d" % (m["STATUS_TICKER_LINES"] + 5))
+    finally:
+        _restore(m, saved)
+
+
+def test_the_window_shows_the_three_things_that_were_asked_for(m):
+    """"count the completed orders, each resource in the chest and ... a count
+    of the deeds it's filling"."""
+    saved, gumps, misc = _window(m)
+    try:
+        m["_status"].update(
+            lap=3, phase="filling", detail="Iron Ingots",
+            pulled=37, listed=1208, filled=12, withdrawn=14, cap=200,
+            stock=[{"name": "Iron Ingots", "have": 837973, "spend": 837973,
+                    "stacks": 15},
+                   {"name": "Copper Ingots", "have": 30654, "spend": 30654,
+                    "stacks": 2}])
+        check("it drew", m["status_draw"](force=True), True)
+        said = gumps.said()
+
+        check("the finished orders taken", "taken 37" in said, True)
+        check("and how many the book still lists",
+              "listed 1,208" in said, True)
+        check("the deeds filled", "filled 12" in said, True)
+        check("against this lap's ceiling", "out 14 of 200" in said, True)
+        check("the lap", "lap 3" in said, True)
+        check("what it is doing", "filling - Iron Ingots" in said, True)
+        check("each resource in the chest", "Iron Ingots" in said, True)
+        check("with its own numbers", "837,973" in said, True)
+        check("and its stack count", "15" in gumps.texts(), True)
+        check("and how many different things there are",
+              "In the chest (2)" in said, True)
+        check("it went to the window's own id", gumps.sent[-1][0],
+              m["STATUS_GUMP_ID"])
+
+        # Biggest first, and the rest counted rather than drawn.
+        m["_status"]["stock"] = [
+            {"name": "thing %02d" % n, "have": n * 1000, "spend": 0,
+             "stacks": 1} for n in range(40)]
+        m["status_draw"](force=True)
+        said = gumps.said()
+        check("the biggest holding leads", "thing 39" in said, True)
+        check("the smallest is not drawn", "thing 00" in said, False)
+        check("and the rest are counted",
+              "+ %d more" % (40 - m["STATUS_MAX_RESOURCES"]) in said, True)
+
+        # Fill only is on the face of it, because it changes what a lap does.
+        m["_fill_only"][0] = True
+        m["status_draw"](force=True)
+        check("fill only is on the face of the window",
+              "FILL ONLY" in gumps.said(), True)
+    finally:
+        _restore(m, saved)
+
+
+def test_everything_in_the_window_stays_inside_it(m):
+    """Positions are worked out from STATUS_GUMP_WIDTH, never written as a
+    number that happens to fit - which is the bug test_inventory_display.py
+    caught the hard way, a Close label at 542 in a 520-wide window.
+
+    This walks every element, at the widest content the window can hold.
+    """
+    saved, gumps, misc = _window(m)
+    try:
+        m["_status"].update(
+            lap=1234, phase="emptying the finished orders",
+            detail="Crystalline Blackrock and then some more words",
+            pulled=123456, listed=987654, filled=1999, withdrawn=2000,
+            cap=2000,
+            stock=[{"name": "a resource with a really quite long name %02d" % n,
+                    "have": 12345678, "spend": 12345678, "stacks": 1234}
+                   for n in range(40)])
+        m["_ticker"][:] = [("a line of the sort the run actually says, with "
+                            "numbers like 837,973 in it", m["HUE_INFO"])
+                           ] * m["STATUS_TICKER_LINES"]
+        m["status_draw"](force=True)
+
+        left, right = gumps.extent(char_width=m["STATUS_CHAR_WIDTH"])
+        check("nothing off the left", left >= 0, True)
+        check("nothing off the right (%d vs %d)"
+              % (right, m["STATUS_GUMP_WIDTH"]),
+              right <= m["STATUS_GUMP_WIDTH"], True)
+
+        low, tall = gumps.bottom()
+        check("nothing below the window (%d vs %d)" % (low, tall),
+              low <= tall, True)
+        check("and the window is not absurdly taller than its contents",
+              tall - low <= 40, True)
+
+        # An empty window - no chest counted yet, nothing said yet - is the
+        # first thing seen on every run, so it is drawn too.
+        m["_status"].update(stock=[], listed=None, lap=0, detail="")
+        m["_ticker"][:] = []
+        m["status_draw"](force=True)
+        left, right = gumps.extent(char_width=m["STATUS_CHAR_WIDTH"])
+        check("an empty window fits too",
+              left >= 0 and right <= m["STATUS_GUMP_WIDTH"], True)
+        low, tall = gumps.bottom()
+        check("and nothing hangs out of the bottom of it", low <= tall, True)
+        check("it says the chest is not counted yet",
+              "not counted yet" in gumps.said(), True)
+        check("and an unknown listed count is not a 0",
+              "listed ?" in gumps.said(), True)
+    finally:
+        _restore(m, saved)
+
+
+def test_the_redraw_is_throttled_but_a_phase_change_never_is(m):
+    """Re-sending a gump replaces it, which flickers - and puts it back at
+    STATUS_GUMP_X/Y, so a window dragged somewhere snaps home. A phase change
+    is the one thing the window exists to show, so it is never thrown away."""
+    saved, gumps, misc = _window(m)
+    try:
+        m["STATUS_REDRAW_MS"] = 100000
+        check("the first draw goes", m["status_set"](filled=1), True)
+        check("the next is held back", m["status_set"](filled=2), False)
+        check("and the one after that", m["status_set"](filled=3), False)
+        check("only one window was sent", len(gumps.sent), 1)
+
+        check("a phase change always goes",
+              m["status_phase"]("handing in", "12 deed(s)"), True)
+        check("so two were sent", len(gumps.sent), 2)
+        check("and the held-back numbers are on it",
+              "filled 3" in gumps.said(), True)
+    finally:
+        _restore(m, saved)
+
+
+def test_status_off_is_spoken_and_gives_the_messages_back(m):
+    """Said on a line of its own, by you, like "fill only" - and it is NOT
+    under FILL_ONLY_ENABLED, because the window has nothing to do with that
+    mode."""
+    saved, gumps, misc = _window(m)
+    inner = {k: m[k] for k in ("new_journal_entries",)}
+    try:
+        me = StubMe.Serial
+        m["new_journal_entries"] = lambda: [SpokenEntry("status off",
+                                                        serial=me)]
+        m["scan_journal"]()
+        check("the window is off", m["status_on"](), False)
+        check("and it was closed, not left on screen",
+              m["STATUS_GUMP_ID"] in gumps.closed, True)
+        check("and it said so", any("status window off" in t
+                                    for t, h in misc.said), True)
+
+        before = len(misc.said)
+        m["log"]("counting the chest")
+        check("the message area is working again", len(misc.said), before + 1)
+
+        m["new_journal_entries"] = lambda: [SpokenEntry("show status",
+                                                        serial=me)]
+        m["scan_journal"]()
+        check("and it comes back on request", m["status_on"](), True)
+        check("redrawing at once", len(gumps.sent) >= 1, True)
+
+        # Not a substring of ordinary speech.
+        for text in ("my status offends me", "status", "statusoff"):
+            check("%r is not a command" % text,
+                  m["spoken_phrase"](SpokenEntry(text, serial=me), text,
+                                     m["STATUS_OFF_PHRASES"]), False)
+    finally:
+        for k, v in inner.items():
+            m[k] = v
+        _restore(m, saved)
+
+
+def test_the_sweep_feeds_the_window_its_counts(m):
+    """The window's "taken" and "listed" are not decoration - they are the
+    sweep's own numbers, which is what makes the backlog visibly count down.
+    """
+    saved, gumps, misc = _window(m)
+    inner = {k: m[k] for k in ("orders_gump", "gump_lines", "parse_header",
+                               "press_orders", "rewind_to_first_page",
+                               "raw_layout", "withdraw", "deed_is_complete",
+                               "has_gump", "open_book", "pull_ceiling",
+                               "scan_journal")}
+    try:
+        m["orders_gump"] = lambda: 0x1
+        m["gump_lines"] = lambda gid, data_only=False: FINISHED_PAGE_WITH_FLAGS
+        m["raw_layout"] = lambda gid: FINISHED_LAYOUT
+        m["press_orders"] = lambda button, filter_text=None, entry=None, \
+            what="": True
+        m["rewind_to_first_page"] = lambda filter_text, entry=None: True
+        m["deed_is_complete"] = lambda item: True
+        m["has_gump"] = lambda gid: True
+        m["open_book"] = lambda: True
+        m["scan_journal"] = lambda: False
+        m["pull_ceiling"] = lambda: (3, "room for 3")
+        taken = {"n": 0}
+
+        def withdraw(order, filter_text, entry=None):
+            taken["n"] += 1
+            return FakeItem("a deed", 1, 0x14EF, 0, 0xC00 + taken["n"])
+        m["withdraw"] = withdraw
+
+        # The page says Displayed: 2, and that is what the window reports.
+        m["_status"]["listed"] = None
+        m["take_one_completed"](filtered=True)
+        check("the listed count comes off the filtered page",
+              m["_status"]["listed"], 2)
+
+        m["_fill_only"][0] = False
+        pulled = m["pull_completed_orders"]()
+        check("the sweep took what it could", len(pulled), 3)
+        check("and the window counted them", m["_status"]["pulled"], 3)
+        check("the phase says what it was doing",
+              m["_status"]["phase"], "emptying the finished orders")
+    finally:
+        for k, v in inner.items():
+            m[k] = v
+        _restore(m, saved)
+
+
+
+# ---------------------------------------------------------------------------
+# Pack space during the hand-in
+# ---------------------------------------------------------------------------
+
+class StubNpc(object):
+    def __init__(self, serial=0x5151):
+        self.Serial = serial
+        self.Name = "a Resource Gatherer"
+
+
+def _handin_world(m, rooms, come_back=True, freed_by_storage=False,
+                  frees=None):
+    """Stub the hand-in down to the pack reading and the trip home.
+
+    `rooms` is the sequence pack_headroom() answers with; the LAST value
+    repeats for ever, so [0] is a pack that is never emptied.
+
+    `freed_by_storage` makes the CARRIED storage the thing that frees the
+    slots, so no travel should happen at all. Otherwise a deposit stop
+    installs `frees` as the new sequence - [99] by default, which is "the
+    deposit worked", or something like [2, 2, 0] for a stop that frees barely
+    enough for one deed, or None for a stop that frees nothing.
+    """
+    keys = ("log", "pack_headroom", "refill_runecraft", "visit_station",
+            "travel_to", "find_gatherer", "give_deed",
+            "collect_replacement", "Misc", "status_phase", "status_set")
+    saved = dict((k, m[k]) for k in keys)
+    seen = {"given": [], "storage": 0, "stations": [], "travelled": [],
+            "said": [], "found": 0}
+    answers = {"rooms": list(rooms)}
+
+    def headroom():
+        if len(answers["rooms"]) > 1:
+            return answers["rooms"].pop(0)
+        return answers["rooms"][0]
+
+    def storage():
+        seen["storage"] += 1
+        if freed_by_storage:
+            answers["rooms"] = [99]
+        return True
+
+    def station(st):
+        seen["stations"].append(st.get("label"))
+        if not freed_by_storage and frees is not False:
+            answers["rooms"] = list(frees if frees else [99])
+        return True
+
+    def travel(folder, point):
+        seen["travelled"].append(point)
+        return (True, str(point)) if come_back else (False, "no rune")
+
+    def gatherer():
+        # ITS OWN SERIAL. The trip returns the mobile this found, not the one
+        # it was handed - travelling invalidates that one - and two stubs with
+        # the same serial could not tell those apart.
+        seen["found"] += 1
+        return StubNpc(0x6262) if come_back else None
+
+    m["log"] = lambda text, hue=None: seen["said"].append(str(text))
+    m["Misc"] = _Stub()
+    m["status_phase"] = lambda phase, detail="": True
+    m["status_set"] = lambda **k: True
+    m["pack_headroom"] = headroom
+    m["refill_runecraft"] = storage
+    m["visit_station"] = station
+    m["travel_to"] = travel
+    m["find_gatherer"] = gatherer
+    m["give_deed"] = lambda npc, deed: (seen["given"].append(int(deed.Serial))
+                                        or True)
+    m["collect_replacement"] = lambda npc, bag, tally: True
+    return saved, seen
+
+
+def test_the_room_for_a_reward_and_a_replacement_is_checked_per_deed(m):
+    """"detect how much my backpack has and leave room to get new deeds and a
+    new item."
+
+    A hand-in takes one deed out and puts two things in: the reward, which the
+    NPC drops into the pack, and the replacement order. A pack at its limit
+    does not refuse that drop - it puts the reward on the ground - and from
+    this script's side that looks exactly like a hand-in that worked.
+    """
+    check("two slots: the reward and the replacement",
+          m["handin_room_needed"](), 2)
+    check("and never none", m["HANDIN_ROOM_PER_DEED"] >= 1, True)
+
+    saved = {"pack_headroom": m["pack_headroom"]}
+    try:
+        m["pack_headroom"] = lambda: 2
+        check("exactly enough is enough", m["handin_has_room"](), True)
+        m["pack_headroom"] = lambda: 1
+        check("one short is not", m["handin_has_room"](), False)
+        m["pack_headroom"] = lambda: 0
+        check("and full is not", m["handin_has_room"](), False)
+
+        # None is NOT zero. A tooltip that will not load must not stop the
+        # hand-in - that would be a worse fault than the one this prevents.
+        m["pack_headroom"] = lambda: None
+        check("a tooltip that will not load does not stop the hand-in",
+              m["handin_has_room"](), True)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_a_full_pack_goes_home_empties_and_comes_back_for_the_rest(m):
+    """"if we get to full, we need to recall back and store the armor and
+    powerscrolls, then return to continue handing in those deeds."
+
+    Full on the first deed: the carried storage is tried, then both deposit
+    stops, then the recall back to the Gatherer - and then every deed goes
+    across.
+    """
+    deeds = [FakeItem("a deed", 1, 0x14EF, 0, 0xD01 + n) for n in range(3)]
+    saved, seen = _handin_world(m, rooms=[0])
+    try:
+        trips = [0]
+        handed, npc = m["handin_pass"](StubNpc(), deeds, set(),
+                                       {"taken": 0, "misses": 0}, None, trips)
+        check("every deed was handed in", handed, 3)
+        check("in order", seen["given"], [0xD01, 0xD02, 0xD03])
+        check("it went home once, not once per deed", trips[0], 1)
+        check("the carried storage was tried first", seen["storage"], 1)
+        check("the armour went in", "Deposit items" in seen["stations"], True)
+        check("and the power scrolls",
+              "Deposit PS" in seen["stations"], True)
+        check("then it recalled back to the hand-in",
+              _at(seen["travelled"], -1), m["HANDIN_POINT"])
+        check("and found the Gatherer again", seen["found"], 1)
+        check("and carried on with the one that look found, not the stale one",
+              getattr(npc, "Serial", None), 0x6262)
+        check("it said why it went",
+              any("rather than dropping the rewards" in s
+                  for s in seen["said"]), True)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_the_carried_storage_alone_saves_the_trip(m):
+    """The Runecrafting Storage is IN the pack, so emptying it costs no travel
+    at all. If that frees the slots there is nothing to recall for - and a
+    needless round trip is two recalls and a fill gate."""
+    deeds = [FakeItem("a deed", 1, 0x14EF, 0, 0xE01)]
+    saved, seen = _handin_world(m, rooms=[0], freed_by_storage=True)
+    try:
+        handed, npc = m["handin_pass"](StubNpc(), deeds, set(),
+                                       {"taken": 0, "misses": 0}, None, [0])
+        check("the deed went across", handed, 1)
+        check("the storage was emptied", seen["storage"], 1)
+        check("no deposit stop was visited", seen["stations"], [])
+        check("and nothing travelled", seen["travelled"], [])
+        check("it said the trip was not needed",
+              any("no trip needed" in s for s in seen["said"]), True)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_a_deposit_that_frees_nothing_does_not_travel_again(m):
+    """A trip that emptied both stops and came back to the same full pack
+    means something in there is not a reward either stop will take - a loose
+    reagent, a tool, an unfilled deed. Three more identical trips would be
+    travel for nothing, so the hand-in stops after the first and says why.
+    """
+    deeds = [FakeItem("a deed", 1, 0x14EF, 0, 0xF01 + n) for n in range(5)]
+    saved, seen = _handin_world(m, rooms=[0], frees=False)
+    try:
+        trips = [0]
+        handed, npc = m["handin_pass"](StubNpc(), deeds, set(),
+                                       {"taken": 0, "misses": 0}, None, trips)
+        check("not one deed went across", handed, 0)
+        check("it went home once and did not try again", trips[0], 1)
+        check("both stops were still emptied", len(seen["stations"]), 2)
+        check("it named the reason",
+              any("not a reward" in s for s in seen["said"]), True)
+        check("and said they ride home",
+              any("ride home" in s for s in seen["said"]), True)
+        check("the caller is told to stop", npc, None)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_the_trips_home_are_capped_and_the_deeds_ride_home(m):
+    """THE CASE THE CEILING IS FOR: each trip frees a little, but not enough -
+    an Armory that is itself nearly full, say - so the hand-in would shuttle
+    one deed at a time for ever. The ceiling is on the WHOLE hand-in, shared
+    with the sweep, and what is left is not lost: it rides home and the next
+    lap's hand-in takes it."""
+    deeds = [FakeItem("a deed", 1, 0x14EF, 0, 0xF01 + n) for n in range(9)]
+    # Two readings' worth of room per trip: one spent by the trip's own
+    # check on the way back, one by the deed that follows it.
+    saved, seen = _handin_world(m, rooms=[0], frees=[2, 2, 0])
+    try:
+        trips = [0]
+        handed, npc = m["handin_pass"](StubNpc(), deeds, set(),
+                                       {"taken": 0, "misses": 0}, None, trips)
+        check("it stopped at the trip ceiling",
+              trips[0], m["HANDIN_DEPOSIT_TRIPS"])
+        check("one deed per trip went across",
+              handed, m["HANDIN_DEPOSIT_TRIPS"])
+        check("and the rest are still in the pack",
+              len(deeds) - handed > 0, True)
+        check("saying they ride home",
+              any("ride home" in s for s in seen["said"]), True)
+
+        # The ceiling is shared: a second pass with the same list travels no
+        # more.
+        before = trips[0]
+        m["handin_pass"](StubNpc(), deeds, set(), {"taken": 0, "misses": 0},
+                         None, trips)
+        check("the sweep does not start the count again", trips[0], before)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_a_trip_that_cannot_get_back_stops_the_hand_in(m):
+    """Dragging a deed at a mobile that was invalidated by travelling is how a
+    deed goes nowhere while the script counts it as handed in. So the NPC is
+    RETURNED by the trip, and None means stop."""
+    deeds = [FakeItem("a deed", 1, 0x14EF, 0, 0x1001 + n) for n in range(3)]
+    saved, seen = _handin_world(m, rooms=[0], come_back=False)
+    try:
+        handed, npc = m["handin_pass"](StubNpc(), deeds, set(),
+                                       {"taken": 0, "misses": 0}, None, [0])
+        check("nothing was handed in", handed, 0)
+        check("and nothing was dragged at a stale NPC", seen["given"], [])
+        check("the caller is told to stop", npc, None)
+        check("saying the deeds ride home",
+              any("ride home" in s for s in seen["said"]), True)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_a_pack_with_room_never_travels(m):
+    """The common case, and the one that must cost nothing: room for every
+    deed, so no storage click, no stop and no recall."""
+    deeds = [FakeItem("a deed", 1, 0x14EF, 0, 0x1101 + n) for n in range(4)]
+    saved, seen = _handin_world(m, rooms=[99])
+    try:
+        trips = [0]
+        handed, npc = m["handin_pass"](StubNpc(), deeds, set(),
+                                       {"taken": 0, "misses": 0}, None, trips)
+        check("all four went across", handed, 4)
+        check("no trip", trips[0], 0)
+        check("no storage click", seen["storage"], 0)
+        check("no station", seen["stations"], [])
+        check("no travel", seen["travelled"], [])
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+
+def test_the_trip_count_is_shared_by_the_main_pass_and_the_sweep(m):
+    """hand_in makes two passes - the deeds it was handed, then a sweep of the
+    pack for any it missed - and ONE ceiling covers both of them.
+
+    A sweep that started the count again would be free to travel as many times
+    over, on exactly the pack that had already proved it would not empty. So
+    the two passes are handed the SAME list, and this insists on the object,
+    not on a number that happens to match.
+    """
+    deeds = [FakeItem("a deed", 1, 0x14EF, 0, 0x1201)]
+    leftover = FakeItem("a missed deed", 1, 0x14EF, 0, 0x1202)
+    keys = ("log", "travel_to", "find_gatherer", "pack_item_count",
+            "find_order_bag", "pack_deeds", "deed_is_complete", "handin_pass",
+            "Misc", "status_phase", "status_set")
+    saved = dict((k, m[k]) for k in keys)
+    seen = []
+    reads = {"n": 0}
+    try:
+        m["log"] = lambda *a, **k: None
+        m["Misc"] = _Stub()
+        m["status_phase"] = lambda phase, detail="": True
+        m["status_set"] = lambda **k: True
+        m["travel_to"] = lambda folder, point: (True, str(point))
+        m["find_gatherer"] = lambda: StubNpc()
+        m["pack_item_count"] = lambda: (0, 0)
+        m["find_order_bag"] = lambda: None
+        m["deed_is_complete"] = lambda item: True
+
+        def pack():
+            reads["n"] += 1
+            return [leftover] if reads["n"] == 1 else []
+        m["pack_deeds"] = pack
+
+        def spy(npc, deeds_in, given, tally, order_bag, trips):
+            seen.append(trips)
+            trips[0] += 1
+            return 0, npc
+        m["handin_pass"] = spy
+
+        m["hand_in"](deeds)
+
+        check("both passes ran", len(seen), 2)
+        check("and were handed the SAME trip count",
+              len(set(id(t) for t in seen)), 1)
+        check("so the count carried over",
+              _at(seen, -1, [0])[0] >= 2, True)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+
+# ---------------------------------------------------------------------------
+# The frozen fallback
+# ---------------------------------------------------------------------------
+
+# Definitions that are MEANT to differ between the gump version and the frozen
+# copy, each with the reason. Anything else differing is drift.
+EXPECTED_DIFFERENCES = {
+    "SCRIPT_VERSION": "each copy says which one is loaded",
+    "log": "the gump version keeps routine lines out of the message area",
+    "scan_journal": "\"status off\" and \"status on\" are only in the gump "
+                    "version",
+    "run_lap": "the phases the window shows",
+    "fill_orders": "collects the chest table the window draws",
+    "main": "starts the window's clock",
+    "pull_completed_orders": "the sweep's phase and its pulled count",
+    "take_one_completed": "reports the listed count the window counts down",
+    "hand_in": "the pack check per deed, and the trip home when it fills",
+    "unfinished_filter": "the gump version hides finished orders from EVERY "
+                         "fill scan, not just fill only - the sweep collects "
+                         "them now",
+    "filter_button": "follows unfinished_filter, which now applies in an "
+                     "ordinary run",
+    "find_first_order": "says once that the book itself is hiding the "
+                        "finished orders",
+}
+
+
+def top_level_defs(path):
+    """{name: its source text} for every top-level def, class and assignment.
+
+    The same mechanism test_combine_ro_books.py uses on the filler's carried
+    half, for the same reason: two copies of a script are only worth having if
+    they can be diffed.
+    """
+    with io.open(path, "r", encoding="utf-8", newline="") as fh:
+        text = fh.read()
+    lines = text.replace("\r\n", "\n").split("\n")
+    tree = ast.parse(text.replace("\r\n", "\n"))
+    out = {}
+    for node in tree.body:
+        names = []
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            names = [node.name]
+        elif isinstance(node, ast.Assign):
+            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        if not names:
+            continue
+        body = "\n".join(lines[node.lineno - 1:node.end_lineno])
+        for name in names:
+            out[name] = body
+    return out
+
+
+def test_the_frozen_fallback_has_not_drifted(m):
+    """"give it a new name so we can fall back to the working one."
+
+    The fallback is only worth having if it still works, and the two copies
+    are only worth keeping apart if the difference between them is known. So:
+    every definition they share must be byte-identical, except the nine listed
+    above with their reasons - and a fix made in one file and not the other
+    shows up here instead of as a mystery months later.
+    """
+    check("the fallback is still there", os.path.exists(FROZEN), True)
+    if not os.path.exists(FROZEN):
+        return
+
+    gumped = top_level_defs(SCRIPT)
+    frozen = top_level_defs(FROZEN)
+    shared = sorted(set(gumped) & set(frozen))
+
+    check("they really are two copies of one script", len(shared) > 300, True)
+    drifted = sorted(n for n in shared
+                     if gumped[n] != frozen[n]
+                     and n not in EXPECTED_DIFFERENCES)
+    check("nothing has drifted", drifted, [])
+
+    # The allowlist may not rot either: an entry that no longer differs is an
+    # entry to delete.
+    stale = sorted(n for n in EXPECTED_DIFFERENCES
+                   if n in shared and gumped[n] == frozen[n])
+    check("no stale entries in the allowlist", stale, [])
+    for name in EXPECTED_DIFFERENCES:
+        check("%s is defined in both" % name, name in shared, True)
+
+
+def test_the_two_copies_say_which_one_they_are(m):
+    """The version line is printed at startup for exactly this reason: two
+    separate debugging rounds were spent on a bug that was fixed on disk and
+    not in the Scripts folder. With two copies in the folder it matters twice
+    as much."""
+    gumped = top_level_defs(SCRIPT)
+    frozen = top_level_defs(FROZEN)
+    check("the gump version says so", "gumped" in gumped["SCRIPT_VERSION"],
+          True)
+    check("the frozen one is at 2026-11-13.1",
+          '"2026-11-13.1"' in frozen["SCRIPT_VERSION"], True)
+    check("and they are not the same string",
+          gumped["SCRIPT_VERSION"] == frozen["SCRIPT_VERSION"], False)
+
+
+def test_the_window_lives_only_in_the_gump_version(m):
+    """What the fork is FOR. The frozen copy is what was running: no window,
+    no quiet message area, no mid-hand-in trip. If any of it leaks over there,
+    the fallback is no longer a fallback."""
+    with io.open(FROZEN, "r", encoding="utf-8") as fh:
+        src = fh.read()
+    for name in ("STATUS_GUMP_ENABLED", "status_send", "JOURNAL_QUIET",
+                 "handin_pass", "HANDIN_ROOM_PER_DEED", "_ticker"):
+        check("the frozen copy has no %s" % name, name in src, False)
+
+    # And it still parses and still has the sweep, which IS in both.
+    try:
+        ast.parse(src)
+        parses = True
+    except SyntaxError as err:
+        parses = "raised %r" % (err,)
+    check("the frozen copy still parses", parses, True)
+    check("and still has the finished-order sweep",
+          "def take_one_completed(filtered=False, verify=True):" in src, True)
+
+
+
+# ---------------------------------------------------------------------------
+# Every finished order, however many trips it takes
+# ---------------------------------------------------------------------------
+
+def _rounds_world(m, packs, come_back=True):
+    """Stub a lap's worth of sweeps. `packs` is how many deeds each round
+    finds; a round is "more still listed" unless it is the last one."""
+    keys = ("log", "rule", "pull_completed_orders", "hand_in",
+            "refill_runecraft", "visit_station", "travel_to", "find_chests",
+            "open_container", "tidy_gumps", "status_phase", "status_set",
+            "deposit_new_orders", "rough_note", "Misc")
+    saved = dict((k, m[k]) for k in keys)
+    seen = {"rounds": 0, "handed": [], "stations": [], "travelled": [],
+            "said": [], "chests": 0, "deposits": 0}
+    order = list(packs)
+
+    def sweep():
+        seen["rounds"] += 1
+        n = order[seen["rounds"] - 1] if seen["rounds"] <= len(order) else 0
+        m["_more_finished"][0] = seen["rounds"] < len(order)
+        return [FakeItem("a deed", 1, 0x14EF, 0, 0x2000 + seen["rounds"] * 100
+                         + i) for i in range(n)]
+
+    m["log"] = lambda text, hue=None: seen["said"].append(str(text))
+    m["rule"] = lambda text: seen["said"].append(str(text))
+    m["Misc"] = _Stub()
+    m["status_phase"] = lambda phase, detail="": True
+    m["status_set"] = lambda **k: True
+    m["tidy_gumps"] = lambda why="": None
+    m["pull_completed_orders"] = sweep
+    m["rough_note"] = lambda: 0
+    m["deposit_new_orders"] = lambda: seen.__setitem__(
+        "deposits", seen["deposits"] + 1)
+    m["hand_in"] = lambda deeds: (seen["handed"].append(len(deeds))
+                                  or len(deeds))
+    m["refill_runecraft"] = lambda: True
+    m["visit_station"] = lambda st: (seen["stations"].append(st.get("label"))
+                                     or True)
+    def travel(folder, point):
+        seen["travelled"].append(str(point))
+        return (True, str(point)) if come_back else (False, "no rune")
+    m["travel_to"] = travel
+
+    def chests():
+        seen["chests"] += 1
+        return [FakeContainer([], serial=0x400CEF90)]
+    m["find_chests"] = chests
+    m["open_container"] = lambda chest, label: True
+    return saved, seen
+
+
+def test_the_lap_cashes_every_finished_order_before_it_fills_anything(m):
+    """"it should not stop doing the completed order UNTILL ALL COMPLETED
+    ORDERS ARE HANDED IN!" - and "no matter how many times it has to go back
+    and forth to hand them in, after that it can work on filling new ones."
+
+    Three packs' worth in the book: sweep, cash, come back, sweep, cash, come
+    back, sweep, cash, come back - and the lap then fills with an EMPTY PACK.
+
+    THE LAST BATCH IS CASHED TOO, as of 2026-11-26. It used to ride to the
+    lap's own hand-in, which meant the fill phase ran with a pack full of
+    finished deeds - "do not pick up any more deeds or try to fill more deeds
+    when there are still deeds in the pack".
+    """
+    saved, seen = _rounds_world(m, packs=[200, 200, 7])
+    try:
+        leftover, handed, chests = m["clear_the_finished_orders"](["old"])
+        check("it swept until the book had none", seen["rounds"], 3)
+        check("cashing every pack, the last one included",
+              seen["handed"], [200, 200, 7])
+        check("and all 407 were handed in before any filling", handed, 407)
+        check("nothing is left in the pack for the fill phase",
+              len(leftover), 0)
+        check("the rewards went in each time",
+              seen["stations"], ["Deposit items", "Deposit PS",
+                                 "Deposit items", "Deposit PS",
+                                 "Deposit items", "Deposit PS"])
+        check("and it recalled back to the book each time",
+              seen["travelled"], [m["START_POINT"]] * 3)
+        check("putting the new orders in the book on every return",
+              seen["deposits"], 3)
+        check("the chests were re-found after the trip, not reused",
+              seen["chests"], 3)
+        # getattr, not c.Serial: a mutation that hands back the chests it
+        # was GIVEN returns the marker strings, and reading .Serial off one
+        # of those raises - an errored mutation proves nothing.
+        check("which is what the fill phase then works from",
+              [getattr(c, "Serial", c) for c in chests], [0x400CEF90])
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_more_finished"][0] = False
+
+
+def test_one_pack_of_finished_orders_is_cashed_before_any_filling(m):
+    """REPLACES test_one_pack_of_finished_orders_makes_no_extra_trip.
+
+    That test pinned the old behaviour: the book running out before the pack
+    did meant the twelve deeds rode to the lap's own hand-in, and the fill
+    phase ran with them in the pack. The owner asked for the other order on
+    2026-11-26 - "fill all completed first / hand in and get new ones / come
+    back and store ... / do not pick up any more deeds or try to fill more
+    deeds when there are still deeds in the pack" - so the trip the old test
+    called unnecessary is the point now.
+
+    It costs one recall per lap, and only on a lap that found a finished
+    order at all: an empty book still makes no trip (see the test below).
+    """
+    saved, seen = _rounds_world(m, packs=[12])
+    try:
+        leftover, handed, chests = m["clear_the_finished_orders"](["old"])
+        check("one sweep", seen["rounds"], 1)
+        check("the twelve were cashed", handed, 12)
+        check("both stops were visited",
+              seen["stations"], ["Deposit items", "Deposit PS"])
+        check("it came back to the book", seen["travelled"],
+              [m["START_POINT"]])
+        check("and put the new orders in it", seen["deposits"], 1)
+        check("nothing is left in the pack for the fill phase",
+              len(leftover), 0)
+        check("the chests were re-found after the trip",
+              [getattr(c, "Serial", c) for c in chests], [0x400CEF90])
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_more_finished"][0] = False
+
+
+def test_an_empty_book_is_one_sweep_and_no_trip(m):
+    saved, seen = _rounds_world(m, packs=[0])
+    try:
+        leftover, handed, chests = m["clear_the_finished_orders"](["old"])
+        check("one sweep", seen["rounds"], 1)
+        check("nothing out", leftover, [])
+        check("nothing cashed", handed, 0)
+        check("and nothing travelled", seen["travelled"], [])
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_more_finished"][0] = False
+
+
+def test_the_rounds_are_bounded_and_say_so(m):
+    """"no matter how many times" is not "for ever". A book that cannot be
+    emptied must not travel until the heat death; the bound is deliberately
+    high - a pack a round - and a lap that reaches it says so and gets on."""
+    saved, seen = _rounds_world(m, packs=[50] * 200)
+    try:
+        leftover, handed, chests = m["clear_the_finished_orders"](["old"])
+        check("it stopped at the bound",
+              seen["rounds"], m["COMPLETED_HANDIN_ROUNDS"])
+        check("having cashed every one of them",
+              handed, 50 * m["COMPLETED_HANDIN_ROUNDS"])
+        check("and it says the next lap carries on",
+              any("next lap carries on" in s for s in seen["said"]), True)
+        check("the bound is a pack a round, not a ration",
+              m["COMPLETED_HANDIN_ROUNDS"] >= 10, True)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_more_finished"][0] = False
+
+
+def test_a_trip_it_cannot_come_back_from_stops_the_rounds(m):
+    """The deeds are cashed before the recall home, so a rune that will not
+    take you back loses nothing - but the lap must stop rather than carry on
+    filling from wherever it is standing."""
+    saved, seen = _rounds_world(m, packs=[200, 200], come_back=False)
+    try:
+        leftover, handed, chests = m["clear_the_finished_orders"](["old"])
+        check("the first pack was still cashed", handed, 200)
+        check("and it stopped there", seen["rounds"], 1)
+        check("with nothing left in hand", leftover, [])
+        check("saying the next lap takes the rest",
+              any("next lap takes the rest" in s for s in seen["said"]), True)
+        check("and it did not deposit at a book it never reached",
+              seen["deposits"], 0)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_more_finished"][0] = False
+
+
+def test_what_was_cashed_early_counts_towards_the_lap(m):
+    """The run stops after enough laps that hand nothing in. A lap that cashed
+    four hundred finished orders and filled nothing did work, and counting it
+    as barren would end the run with a backlog still in the book."""
+    import ast
+    with open(SCRIPT, "r", encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    lap = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "run_lap":
+            lap = node
+    check("run_lap exists", lap is not None, True)
+    if lap is None:
+        return
+
+    # Every exit AFTER the clear must carry handed_early. The two before it
+    # cannot - the name does not exist yet - and 0 is right there.
+    call = None
+    returns = []
+    for node in ast.walk(lap):
+        if (isinstance(node, ast.Call)
+                and getattr(node.func, "id", None)
+                == "clear_the_finished_orders"):
+            call = node.lineno
+        if isinstance(node, ast.Return):
+            returns.append(node)
+    check("the lap clears the finished orders", call is not None, True)
+    if call is None:
+        return
+    after = [ast.dump(r) for r in returns if r.lineno > call]
+    check("every exit after it is reached", len(after) >= 3, True)
+    check("and every one of them counts what was cashed",
+          [r for r in after if "handed_early" not in r], [])
+
+
+
+def test_the_sweep_puts_yes_in_the_last_box_and_nothing_in_the_first(m):
+    """"The last column should be set to yes, the first column blank for those
+    text entries."
+
+    A resource name left in the Item box narrows the sweep to that one
+    resource, which is the whole waste being ended here - the capture that
+    prompted it showed "Frostwo" sitting in that box with 99 rows behind it.
+    Every press goes through orders_action, so that is where it is proved.
+    """
+    spy = FilterSpy()
+    saved = {k: m[k] for k in ("Gumps", "log", "say_once")}
+    try:
+        m["Gumps"] = spy
+        m["log"] = lambda *a, **k: None
+        m["say_once"] = lambda *a, **k: None
+        ids = m["orders_ids"]()
+
+        # A name filter first, so the boxes are not blank by accident - this
+        # is the state the sweep actually inherits from the fill phase.
+        m["_fill_only"][0] = False
+        m["orders_action"](ids["item_filter"], "Frostwood Boards")
+        check("the fill scan did put a name in the first box",
+              spy.box(ids["item_field"]), "Frostwood Boards")
+
+        m["orders_action"](ids["completed_filter"],
+                           m["COMPLETED_FILTER_TEXT"],
+                           ids["completed_field"])
+        check("the last box carries Yes",
+              spy.box(ids["completed_field"]), m["COMPLETED_FILTER_TEXT"])
+        check("and the first box is BLANK",
+              spy.box(ids["item_field"]), "")
+        check("as is every other box",
+              [v for i, v in zip(spy.sent["ids"], spy.sent["values"])
+               if i != ids["completed_field"]], ["", "", "", ""])
+
+        # Every press the sweep makes, not just the filter - a row withdrawal
+        # that carried the name would put it straight back.
+        for button, what in ((m["ORDERS_NEXT_BUTTON"], "next page"),
+                             (ids["withdraw_base"], "a row withdrawal")):
+            m["orders_action"](button, m["COMPLETED_FILTER_TEXT"],
+                               ids["completed_field"])
+            check("%s keeps Yes in the last box" % what,
+                  spy.box(ids["completed_field"]),
+                  m["COMPLETED_FILTER_TEXT"])
+            check("%s leaves the first box blank" % what,
+                  spy.box(ids["item_field"]), "")
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_fill_only"][0] = False
+
+
+def test_the_sweep_says_whether_more_are_still_listed(m):
+    """_more_finished is what sends the lap back for another round, so it has
+    to come from the sweep itself and not from a guess.
+
+    True when the sweep stopped because the PACK filled; False when the book
+    ran out first - and False is what lets the lap get on with filling.
+    """
+    keys = ("log", "has_gump", "open_book", "orders_gump", "pull_ceiling",
+            "pull_one_completed", "parse_header", "gump_lines",
+            "scan_journal", "status_phase", "status_set")
+    saved = dict((k, m[k]) for k in keys)
+    try:
+        m["log"] = lambda *a, **k: None
+        m["orders_gump"] = lambda: 0x1
+        m["gump_lines"] = lambda gid, data_only=False: []
+        m["parse_header"] = lambda strings: {"displayed": 40}
+        m["has_gump"] = lambda gid: True
+        m["open_book"] = lambda: True
+        m["scan_journal"] = lambda: False
+        m["status_phase"] = lambda phase, detail="": True
+        m["status_set"] = lambda **k: True
+        m["_fill_only"][0] = False
+
+        # The pack is the limit: three allowed, and the deeds keep coming.
+        m["pull_ceiling"] = lambda: (3, "room for 3")
+        taken = {"n": 0}
+
+        def endless(filtered=False, verify=True):
+            taken["n"] += 1
+            return FakeItem("a deed", 1, 0x14EF, 0, 0x3000 + taken["n"]), "took"
+        m["pull_one_completed"] = endless
+        m["_more_finished"][0] = False
+        got = m["pull_completed_orders"]()
+        check("the pack stopped it", len(got), 3)
+        check("so the lap is told there are more", m["_more_finished"][0],
+              True)
+
+        # The book runs out first.
+        def runs_out(filtered=False, verify=True):
+            taken["n"] += 1
+            if taken["n"] > 1:
+                return None, "none"
+            return FakeItem("a deed", 1, 0x14EF, 0, 0x3100), "took"
+        taken["n"] = 0
+        m["pull_ceiling"] = lambda: (50, "room for 50")
+        m["pull_one_completed"] = runs_out
+        m["_more_finished"][0] = True
+        got = m["pull_completed_orders"]()
+        check("one deed came out", len(got), 1)
+        check("and the lap is told the book is clear",
+              m["_more_finished"][0], False)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_fill_only"][0] = False
+        m["_more_finished"][0] = False
+
+
+def test_without_a_start_rune_there_are_no_rounds(m):
+    """The mid-lap hand-in recalls to the Gatherer and back. With no start
+    rune configured there is no "back" - the run would be left standing at the
+    NPC with the book out of reach - so it does one pass and lets the lap
+    carry on the way it always did."""
+    saved, seen = _rounds_world(m, packs=[200, 200, 5])
+    was = m["START_POINT"]
+    try:
+        m["START_POINT"] = ""
+        leftover, handed, chests = m["clear_the_finished_orders"](["old"])
+        check("one sweep only", seen["rounds"], 1)
+        check("nothing was cashed mid-lap", handed, 0)
+        check("and nothing travelled", seen["travelled"], [])
+        check("the deeds go back to the lap", len(leftover), 200)
+    finally:
+        m["START_POINT"] = was
+        for k, v in saved.items():
+            m[k] = v
+        m["_more_finished"][0] = False
+
+
+
+# ---------------------------------------------------------------------------
+# The new orders go in the book before the lap ends
+# ---------------------------------------------------------------------------
+
+def _lap_world(m, travels_back=True, filled=1):
+    """Run a whole lap with every step stubbed to record its name."""
+    keys = ("log", "rule", "Misc", "status_phase", "status_set",
+            "checkpoint", "travel_to", "bin_the_junk", "deposit_new_orders",
+            "find_chests", "open_container", "organize_chests",
+            "clear_the_finished_orders", "orders_this_lap", "fill_orders",
+            "tidy_gumps", "hand_in", "refill_runecraft", "visit_station",
+            "store_filled_orders", "pack_item_count")
+    saved = dict((k, m[k]) for k in keys)
+    seen = []
+    said = []
+
+    def note(name, answer=None):
+        def call(*a, **k):
+            seen.append(name)
+            return answer
+        return call
+
+    m["log"] = lambda text, hue=None: said.append(str(text))
+    m["rule"] = lambda text: said.append(str(text))
+    m["Misc"] = _Stub()
+    m["status_phase"] = lambda phase, detail="": True
+    m["status_set"] = lambda **k: True
+    m["checkpoint"] = note("checkpoint")
+    m["bin_the_junk"] = note("trash")
+    m["deposit_new_orders"] = note("deposit orders", 0)
+    # A real container: run_lap reads chest.Serial to open each one.
+    m["find_chests"] = note("find chests",
+                            [FakeContainer([], serial=0x400CEF90)])
+    m["open_container"] = lambda chest, label: True
+    m["organize_chests"] = lambda chests, top_up=False: None
+    m["clear_the_finished_orders"] = lambda chests: ([], 0, chests)
+    m["orders_this_lap"] = lambda: (50, "room")
+    m["tidy_gumps"] = lambda why="": None
+    m["refill_runecraft"] = note("runecraft")
+    m["store_filled_orders"] = note("bank", 0)
+    m["pack_item_count"] = lambda: (0, 0)
+
+    def fill(chests, offset):
+        seen.append("fill")
+        deeds = [FakeItem("a deed", 1, 0x14EF, 0, 0xE000 + n)
+                 for n in range(filled)]
+        return deeds, False, offset
+
+    def travel(folder, point):
+        seen.append("travel %s" % point)
+        # Only the trip BACK to the book fails when travels_back is
+        # off. Failing the lap's opening travel too would abort it at
+        # the first line and prove nothing about the end.
+        if not travels_back and any(s.startswith("station")
+                                    for s in seen):
+            return (False, "no rune")
+        return (True, str(point))
+
+    def station(st):
+        seen.append("station %s" % st.get("label"))
+        return True
+
+    m["fill_orders"] = fill
+    m["travel_to"] = travel
+    m["visit_station"] = station
+    m["hand_in"] = lambda deeds: (seen.append("hand in") or len(deeds))
+    m["_fill_only"][0] = False
+    return saved, seen, said
+
+
+def test_the_new_orders_go_in_the_book_after_the_deposit_stops(m):
+    """"After depositing our items and scrolls, we can go ahead and deposit
+    the new orders collected too."
+
+    Every hand-in earns a replacement and there is no ceiling on them, so a
+    lap that hands in two hundred deeds ends carrying two hundred new ones -
+    and they cost pack slots exactly like loose deeds, because the room check
+    reads the backpack's RECURSIVE item count.
+    """
+    saved, seen, said = _lap_world(m)
+    try:
+        m["run_lap"](1, 0)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_fill_only"][0] = False
+
+    check("the lap handed in", "hand in" in seen, True)
+    check("then visited both stops",
+          [s for s in seen if s.startswith("station")],
+          ["station Deposit items", "station Deposit PS"])
+    check("and deposited the new orders twice in all - once at each end",
+          seen.count("deposit orders"), 2)
+
+    # THE ORDER IS THE POINT - and these are collected as LISTS rather
+    # than read with max(), which raises on the very mutation that removes
+    # the step. An errored mutation proves nothing.
+    stations = [i for i, s in enumerate(seen) if s.startswith("station")]
+    deposits = [i for i, s in enumerate(seen) if s == "deposit orders"]
+    back = [i for i, s in enumerate(seen)
+            if s == "travel %s" % m["START_POINT"]]
+
+    check("the stops happened at all", bool(stations), True)
+    check("the deposits happened at all", bool(deposits), True)
+    check("the last deposit comes after the last stop",
+          bool(stations) and bool(deposits)
+          and max(deposits) > max(stations), True)
+
+    # And it recalled back to the book first - the book is at START_POINT,
+    # the stops are not.
+    check("it recalled back to the book", bool(back), True)
+    check("before depositing",
+          bool(back) and bool(deposits) and max(back) < max(deposits), True)
+    check("and after the stops",
+          bool(back) and bool(stations) and max(back) > max(stations), True)
+
+
+def test_a_failed_recall_leaves_the_orders_for_the_next_lap(m):
+    """Not fatal and not lost: the deeds stay in the bag and the deposit at
+    the top of the next lap is the catch-all."""
+    saved, seen, said = _lap_world(m, travels_back=False)
+    try:
+        m["run_lap"](1, 0)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_fill_only"][0] = False
+
+    check("it says it could not get back",
+          any("deposit the new orders" in s for s in said), True)
+    check("and says where they go instead",
+          any("top of the next lap" in s for s in said), True)
+
+
+def test_the_end_deposit_can_be_switched_off(m):
+    """WITH A LAP THAT WOULD OTHERWISE DO IT - checked against a lap that
+    deposits nothing anyway, the flag would look honoured either way."""
+    saved, seen, said = _lap_world(m)
+    was = m["DEPOSIT_ORDERS_AT_END"]
+    try:
+        m["DEPOSIT_ORDERS_AT_END"] = False
+        m["run_lap"](1, 0)
+    finally:
+        m["DEPOSIT_ORDERS_AT_END"] = was
+        for k, v in saved.items():
+            m[k] = v
+        m["_fill_only"][0] = False
+
+    check("only the opening deposit runs", seen.count("deposit orders"), 1)
+    stations = [i for i, s in enumerate(seen) if s.startswith("station")]
+    deposits = [i for i, s in enumerate(seen) if s == "deposit orders"]
+    check("the stops still happened", bool(stations), True)
+    check("and the one deposit was before them, not after",
+          bool(stations) and bool(deposits)
+          and min(deposits) < max(stations), True)
+
+
+def test_the_opening_deposit_is_kept_as_the_catch_all(m):
+    """It costs nothing when there is nothing to put away - the function
+    returns before opening anything - and it is what rescues a lap that ended
+    badly."""
+    import ast
+    with open(SCRIPT, "r", encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    lap = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "run_lap":
+            lap = node
+    check("run_lap exists", lap is not None, True)
+    if lap is None:
+        return
+    calls = [n for n in ast.walk(lap)
+             if isinstance(n, ast.Call)
+             and getattr(n.func, "id", None) == "deposit_new_orders"]
+    # Three as of 2026-11-26: the opening catch-all, the pre-fill gate's one
+    # for a deed that is still in the pack, and the one at the end of the lap.
+    # cash_and_return has its own, which is not in run_lap at all.
+    check("the opening deposit, the gate's and the closing one",
+          len(calls), 3)
+    check("and the first of them is the opening one",
+          min(c.lineno for c in calls)
+          < min(n.lineno for n in ast.walk(lap)
+                if isinstance(n, ast.Call)
+                and getattr(n.func, "id", None) == "fill_orders"), True)
+
+
+# ---------------------------------------------------------------------------
+# A pack with a deed in it fills nothing
+# ---------------------------------------------------------------------------
+
+def _gate_world(m, done=0, waiting=0, clears=True, comes_back=True):
+    """A lap whose pack holds deeds. `clears` is whether putting them away
+    works - False leaves them there, which must stop the filling.
+
+    `comes_back` False fails the recall home AFTER the deposit stops, which
+    is the gate's own trip failing."""
+    keys = ("log", "rule", "Misc", "status_phase", "status_set", "checkpoint",
+            "travel_to", "bin_the_junk", "deposit_new_orders", "find_chests",
+            "open_container", "organize_chests", "clear_the_finished_orders",
+            "orders_this_lap", "fill_orders", "tidy_gumps", "hand_in",
+            "refill_runecraft", "visit_station", "store_filled_orders",
+            "pack_item_count", "deeds_still_held", "rough_note")
+    saved = dict((k, m[k]) for k in keys)
+    seen = []
+    said = []
+    held = {"done": done, "waiting": waiting}
+
+    def deeds():
+        seen.append("look at the pack")
+        return ([FakeItem("a deed", 1, 0x14EF, 0, 0xD000 + n)
+                 for n in range(held["done"])],
+                [FakeItem("a deed", 1, 0x14EF, 0, 0xD100 + n)
+                 for n in range(held["waiting"])])
+
+    def deposit():
+        """The SECOND call is the gate's.
+
+        run_lap opens with the catch-all deposit, and a stub where that one
+        succeeds leaves nothing for the gate to find - so the gate's branch
+        would never run and the test would pass on a script that had no gate
+        at all. The case the gate exists for is the opening deposit NOT
+        getting them in, so that is what this models.
+        """
+        seen.append("deposit orders")
+        if clears and len([s for s in seen if s == "deposit orders"]) > 1:
+            held["waiting"] = 0
+        return 0
+
+    def hand(batch):
+        seen.append("hand in")
+        if clears:
+            held["done"] = 0
+        return len(batch)
+
+    def bank(batch):
+        seen.append("bank")
+        if clears:
+            held["done"] = 0
+        return len(batch)
+
+    m["log"] = lambda text, hue=None: said.append(str(text))
+    m["rule"] = lambda text: said.append(str(text))
+    m["Misc"] = _Stub()
+    m["status_phase"] = lambda phase, detail="": True
+    m["status_set"] = lambda **k: True
+    m["rough_note"] = lambda: 0
+    m["checkpoint"] = lambda keep=(), why="": None
+    m["bin_the_junk"] = lambda why="": 0
+    m["organize_chests"] = lambda chests, top_up=False: None
+    m["open_container"] = lambda chest, label: True
+    m["tidy_gumps"] = lambda why="": None
+    m["refill_runecraft"] = lambda: True
+    m["pack_item_count"] = lambda: (0, 0)
+    m["orders_this_lap"] = lambda: (50, "room")
+    m["clear_the_finished_orders"] = lambda chests: ([], 0, chests)
+    m["find_chests"] = lambda: [FakeContainer([], serial=0x400CEF90)]
+    m["deeds_still_held"] = deeds
+    m["deposit_new_orders"] = deposit
+    m["hand_in"] = hand
+    m["store_filled_orders"] = bank
+    m["visit_station"] = lambda st: (seen.append("station %s"
+                                                 % st.get("label")) or True)
+    def travel(folder, point):
+        seen.append("travel %s" % point)
+        # Only the trip back, and only once a stop has been visited - failing
+        # the lap's opening recall would abort it at the first line and prove
+        # nothing about the gate.
+        if not comes_back and any(s.startswith("station") for s in seen):
+            return (False, "no rune")
+        return (True, str(point))
+    m["travel_to"] = travel
+
+    def fill(chests, offset):
+        seen.append("fill")
+        return [], False, offset
+    m["fill_orders"] = fill
+    m["_fill_only"][0] = False
+    return saved, seen, said
+
+
+def _gate_restore(m, saved):
+    for k, v in saved.items():
+        m[k] = v
+    m["_fill_only"][0] = False
+
+
+def _step_at(seen, name):
+    """Where `name` happened, or -1. NEVER list.index().
+
+    A mutation that stops the lap filling leaves "fill" out of the list
+    altogether, and index() raises on it - which kills the runner and masks
+    every test after this one. -1 fails the comparison instead, by name.
+    """
+    return seen.index(name) if name in seen else -1
+
+
+def test_an_unfilled_deed_in_the_pack_goes_in_the_book_before_filling(m):
+    """"do not pick up any more deeds or try to fill more deeds when there are
+    still deeds in the pack" - and an unfilled one belongs in the book."""
+    saved, seen, said = _gate_world(m, waiting=4)
+    try:
+        m["run_lap"](1, 0)
+    finally:
+        _gate_restore(m, saved)
+
+    check("and then filled", "fill" in seen, True)
+    deposits = [i for i, s in enumerate(seen) if s == "deposit orders"]
+    # TWO: the catch-all at the top of the lap, and the gate's own when that
+    # one did not get them in. One means the gate skipped it.
+    check("the catch-all tried and so did the gate", len(deposits), 2)
+    check("both before anything was filled",
+          bool(deposits) and 0 <= max(deposits) < _step_at(seen, "fill"), True)
+    check("saying what it found",
+          any("unfilled deed(s) in the pack" in s for s in said), True)
+
+
+def test_a_finished_deed_in_the_pack_is_handed_in_before_filling(m):
+    """A finished one belongs at the Gatherer, and that is a trip - the whole
+    return leg, so the rewards and the new orders are put away too."""
+    saved, seen, said = _gate_world(m, done=6)
+    try:
+        m["run_lap"](1, 0)
+    finally:
+        _gate_restore(m, saved)
+
+    check("it handed them in", "hand in" in seen, True)
+    # The two the gate's own trip makes. This lap fills nothing (the stub
+    # returns no deeds), so it has no hand-in of its own and no second pair.
+    check("visited the stops", [s for s in seen if s.startswith("station")],
+          ["station Deposit items", "station Deposit PS"])
+    check("and filled afterwards",
+          0 <= _step_at(seen, "hand in") < _step_at(seen, "fill"), True)
+    check("saying why",
+          any("handing them in before anything is filled" in s
+              for s in said), True)
+
+
+def test_a_deed_that_will_not_go_away_stops_the_filling(m):
+    """The one that matters. If it cannot be put in the book and cannot be
+    handed in, the lap must NOT fill - that is the instruction, and a pack
+    with deeds in it is how the book comes to refuse the next withdrawal."""
+    saved, seen, said = _gate_world(m, done=2, waiting=3, clears=False)
+    try:
+        handed, stop, offset = m["run_lap"](1, 0)
+    finally:
+        _gate_restore(m, saved)
+
+    check("nothing was filled", "fill" in seen, False)
+    check("it tried the book first", "deposit orders" in seen, True)
+    check("and the Gatherer", "hand in" in seen, True)
+    check("then said what is still in the pack",
+          any("5 deed(s) are still in your pack (2 finished, 3 unfilled)" in s
+              for s in said), True)
+    check("and it is not a reason to stop the run", stop, False)
+
+
+def test_a_gate_trip_that_cannot_come_back_stops_the_lap(m):
+    """FOUND BY READING, not by a test: the early return handed back
+    `next_offset`, which the FILL PHASE assigns - and the fill phase has not
+    run at that point. It raised instead of stopping the lap.
+
+    The deeds are cashed before the recall home, so nothing is lost; the lap
+    must stop rather than fill from wherever it is standing.
+    """
+    saved, seen, said = _gate_world(m, done=3, comes_back=False)
+    try:
+        handed, stop, offset = m["run_lap"](1, 4)
+    except Exception as err:
+        handed, stop, offset = "raised %r" % (err,), None, None
+    finally:
+        _gate_restore(m, saved)
+
+    check("the deeds were still cashed", handed, 3)
+    check("the lap stopped", stop, True)
+    check("and handed back the rotation it started with", offset, 4)
+    check("nothing was filled", "fill" in seen, False)
+
+
+def test_a_clear_pack_fills_without_a_detour(m):
+    """The ordinary lap: nothing in the pack, so no book, no Gatherer, no
+    trip - straight to the filling."""
+    saved, seen, said = _gate_world(m)
+    try:
+        m["run_lap"](1, 0)
+    finally:
+        _gate_restore(m, saved)
+
+    check("it looked", "look at the pack" in seen, True)
+    check("and filled", "fill" in seen, True)
+    before = seen[:_step_at(seen, "fill")] if "fill" in seen else list(seen)
+    check("without handing anything in first", "hand in" in before, False)
+    check("without a trip", [s for s in before if s.startswith("station")],
+          [])
+    # ONE deposit, not none: the catch-all at the top of every lap has always
+    # run, and it costs nothing when there is nothing to put away. What must
+    # not happen is the gate's second one.
+    check("and only the opening deposit, not the gate's",
+          before.count("deposit orders"), 1)
+
+
+def test_in_fill_only_a_finished_deed_goes_to_the_book_not_the_gatherer(m):
+    """The mode exists to BUILD a stock of finished deeds. Handing them in is
+    the one thing it must never do, gate or no gate."""
+    saved, seen, said = _gate_world(m, done=5)
+    try:
+        m["_fill_only"][0] = True
+        m["run_lap"](1, 0)
+    finally:
+        _gate_restore(m, saved)
+
+    check("they were banked", "bank" in seen, True)
+    check("and not handed in", "hand in" in seen, False)
+    check("then it filled", "fill" in seen, True)
+    check("in that order",
+          0 <= _step_at(seen, "bank") < _step_at(seen, "fill"), True)
+
+
+def test_the_gate_reads_the_order_bag_as_well_as_the_pack(m):
+    """The new orders are parked in the order bag, they count against the same
+    recursive pack limit, and they are deeds. A gate that only looked at the
+    top level would pass a pack with two hundred of them in it."""
+    import ast
+    with open(SCRIPT, "r", encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.FunctionDef)
+                and node.name == "deeds_still_held"):
+            body = ast.dump(node)
+            check("it reads the pack", "pack_deeds" in body, True)
+            check("and the order bag", "bag_deeds" in body, True)
+            check("re-opening it rather than trusting the snapshot",
+                  "reopen" in body, True)
+            check("and it tells finished from unfilled",
+                  "deed_is_complete" in body, True)
+            break
+    else:
+        check("deeds_still_held exists", False, True)
+
+
+# ---------------------------------------------------------------------------
+# Rough stones
+# ---------------------------------------------------------------------------
+
+class RoughPack(object):
+    """A backpack holding stacks, for the rough-stone count."""
+
+    def __init__(self, items=()):
+        self.Contains = list(items)
+        self.Serial = 0x400BEEF0
+
+
+class RoughMe(object):
+    Name = "Mr Gatherer"
+    Serial = 0x41414141
+
+    def __init__(self, pack=None):
+        self.Backpack = pack
+
+
+def _stone(amount, name="rough stone", serial=0x7000, item_id=0x1779):
+    return FakeItem(name, amount, item_id, 0, serial)
+
+
+def _rough_world(m, items=()):
+    saved = {k: m[k] for k in ("Player", "status_set")}
+    m["Player"] = RoughMe(RoughPack(items))
+    m["status_set"] = lambda **k: True
+    m["_rough"].update(run=0, pack=0, seen=0)
+    return saved
+
+
+def test_the_rough_stones_are_counted_as_they_arrive(m):
+    saved = _rough_world(m)
+    try:
+        pack = m["Player"].Backpack
+        check("nothing yet", m["rough_note"](), 0)
+
+        pack.Contains = [_stone(120)]
+        check("120 arrive", m["rough_note"](), 120)
+        check("and looking again does not count them twice",
+              m["rough_note"](), 120)
+
+        # The stack merges rather than arriving as a second stack, which is
+        # what a message count would get wrong.
+        pack.Contains = [_stone(300)]
+        check("a merged stack counts only the increase",
+              m["rough_note"](), 300)
+
+        # The Armory takes them. The run total must not fall.
+        pack.Contains = []
+        check("the total holds when they are deposited",
+              m["rough_note"](), 300)
+        check("and the pack figure follows what is really there",
+              m["_rough"]["pack"], 0)
+
+        pack.Contains = [_stone(45)]
+        check("the next lot is added on top", m["rough_note"](), 345)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_rough"].update(run=0, pack=0, seen=0)
+
+
+def test_only_rough_stones_are_counted(m):
+    saved = _rough_world(m, [
+        _stone(10),
+        _stone(99, name="iron ingots", serial=0x7001, item_id=0x1BF2),
+        _stone(7, name="a Rough Stone", serial=0x7002),
+        _stone(5, name=None, serial=0x7003),
+    ])
+    try:
+        check("the two stones, whatever their case", m["rough_note"](), 17)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_rough"].update(run=0, pack=0, seen=0)
+
+
+def test_an_unreadable_pack_is_not_a_crash(m):
+    saved = _rough_world(m)
+    try:
+        m["Player"] = RoughMe(None)
+        check("no backpack counts nothing", m["rough_stones_held"](), 0)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+        m["_rough"].update(run=0, pack=0, seen=0)
+
+
+def test_the_count_is_banked_before_anything_empties_the_pack(m):
+    """The stones go to the Armory mid-hand-in whenever the pack fills. If the
+    count were only taken afterwards, every trip home would lose a pack's
+    worth of stones out of the total."""
+    import ast
+    with open(SCRIPT, "r", encoding="utf-8") as fh:
+        src = fh.read()
+    tree = ast.parse(src)
+    for name, must in (("handin_pass", "after each deed is given"),
+                       ("handin_deposit_trip", "before the pack is emptied"),
+                       ("hand_in", "at the start, as the baseline"),
+                       ("cash_and_return", "after the hand-in")):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == name:
+                check("%s counts them %s" % (name, must),
+                      "rough_note" in ast.dump(node), True)
+                break
+        else:
+            check("%s exists" % name, False, True)
+
+    # And in handin_deposit_trip it must come BEFORE the emptying, or it
+    # counts a pack that has already been emptied.
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.FunctionDef)
+                and node.name == "handin_deposit_trip"):
+            note = empty = None
+            for call in ast.walk(node):
+                if isinstance(call, ast.Call):
+                    who = getattr(call.func, "id", None)
+                    if who == "rough_note" and note is None:
+                        note = call.lineno
+                    if who == "refill_runecraft" and empty is None:
+                        empty = call.lineno
+            check("the count comes before the storage is emptied",
+                  note is not None and empty is not None and note < empty,
+                  True)
+            break
+
+
+def test_the_count_starts_again_on_every_run(m):
+    """"the count would reset naturally each time i stop or restart the
+    script" - and Razor keeps a script LOADED between runs, so the module
+    being re-exec'd cannot be relied on."""
+    import ast
+    with open(SCRIPT, "r", encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "main":
+            body = ast.dump(node)
+            check("main zeroes the count", "_rough" in body, True)
+            check("the way it zeroes the mode it keeps beside it",
+                  "_fill_only" in body, True)
+            break
+    else:
+        check("main exists", False, True)
+
+
+def test_the_window_shows_the_rough_stone_count(m):
+    saved, gumps, misc = _window(m)
+    try:
+        m["_status"].update(rough=12345, rough_pack=678)
+        check("it drew", m["status_draw"](force=True), True)
+        said = gumps.said()
+        check("the line is there", "Rough stones" in said, True)
+        check("with the run's total", "this run 12,345" in said, True)
+        check("and what is still being carried",
+              "in the pack 678" in said, True)
+    finally:
+        _restore(m, saved)
+        m["_status"].update(rough=0, rough_pack=0)
+
+
+# ---------------------------------------------------------------------------
+# The forges, binned where they arrive
+# ---------------------------------------------------------------------------
+
+def _bin_world(m, passes):
+    """`passes` is what each trash_junk() call answers, in turn."""
+    saved = {k: m[k] for k in ("trash_junk", "log", "status_set")}
+    seen = {"calls": 0, "said": []}
+    answers = list(passes)
+
+    def junk():
+        seen["calls"] += 1
+        return (answers[seen["calls"] - 1]
+                if seen["calls"] <= len(answers) else 0)
+
+    m["trash_junk"] = junk
+    m["log"] = lambda text, hue=None: seen["said"].append(str(text))
+    m["status_set"] = lambda **k: True
+    return saved, seen
+
+
+def test_the_bin_keeps_going_past_one_calls_ceiling(m):
+    """REPORTED: "it\'s not throwing out the portable forges in the main
+    backpack ... or they pile up."
+
+    trash_junk() stops at TRASH_MAX_PER_LAP a call, which is 25, and it is
+    shared with the frozen copy so the ceiling is not raised there. A hand-in
+    pays out an item per deed and a lap hands in up to MAX_ORDERS_PER_RUN of
+    them, so one call cannot clear one trip.
+    """
+    ceiling = m["TRASH_MAX_PER_LAP"]
+    saved, seen = _bin_world(m, [ceiling, ceiling, 7])
+    try:
+        check("every one of them was binned", m["bin_the_junk"]("why"),
+              ceiling * 2 + 7)
+        check("in three passes", seen["calls"], 3)
+        check("and it says how many, and why",
+              any("%d junk item(s) binned - why" % (ceiling * 2 + 7) in s
+                  for s in seen["said"]), True)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_a_pass_that_finds_fewer_than_its_ceiling_is_the_last(m):
+    """The ordinary lap has nothing to bin, and it must not cost twelve
+    openings of the backpack to find that out - pack_items() reopens the pack
+    and pauses on every single one."""
+    ceiling = m["TRASH_MAX_PER_LAP"]
+    saved, seen = _bin_world(m, [0])
+    try:
+        check("nothing binned", m["bin_the_junk"](), 0)
+        check("one pass only", seen["calls"], 1)
+        check("and it says nothing at all about it", seen["said"], [])
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+    saved, seen = _bin_world(m, [ceiling - 1])
+    try:
+        check("one short of the ceiling is still the end",
+              m["bin_the_junk"](), ceiling - 1)
+        check("so one pass", seen["calls"], 1)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_the_bin_is_bounded(m):
+    """A bag that will not take anything must not be asked for ever. The
+    passes are bounded and the bound is well over a lap's worth."""
+    ceiling = m["TRASH_MAX_PER_LAP"]
+    saved, seen = _bin_world(m, [ceiling] * 500)
+    try:
+        check("it binned a bound amount", m["bin_the_junk"](),
+              ceiling * m["TRASH_PASSES"])
+        check("it stopped at the bound", seen["calls"], m["TRASH_PASSES"])
+        check("the bound covers a full lap of hand-ins",
+              m["TRASH_PASSES"] * ceiling >= m["MAX_ORDERS_PER_RUN"], True)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_a_trash_junk_that_answers_nothing_does_not_poison_the_total(m):
+    """FOUND BY A STUB: a count that is added to blindly takes a None with it
+    and the lap dies on a TypeError."""
+    saved, seen = _bin_world(m, [None])
+    try:
+        try:
+            got = m["bin_the_junk"]()
+        except Exception as err:
+            got = "raised %r" % (err,)
+        check("it answers a number", got, 0)
+        check("and stops", seen["calls"], 1)
+    finally:
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_binning_switched_off_asks_nothing(m):
+    saved, seen = _bin_world(m, [25] * 5)
+    was = m["TRASH_ENABLED"]
+    try:
+        m["TRASH_ENABLED"] = False
+        check("nothing binned", m["bin_the_junk"](), 0)
+        check("and trash_junk never called", seen["calls"], 0)
+    finally:
+        m["TRASH_ENABLED"] = was
+        for k, v in saved.items():
+            m[k] = v
+
+
+def test_the_hand_in_bins_its_own_rewards_after_measuring_the_growth(m):
+    """The rewards arrive AT THE GATHERER and the trash bag is carried, so
+    binning there costs no travel. It waited for the top of the next lap
+    before, which on a lap that makes several trips is a pack of forges
+    carried through every one of them.
+
+    AFTER the growth report, never before: that measurement is what
+    HANDIN_EXPANSION is set from, and binning first would read as a hand-in
+    that cost no slots at all.
+    """
+    import ast
+    with open(SCRIPT, "r", encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "hand_in":
+            binned = grew = None
+            for inner in ast.walk(node):
+                if (isinstance(inner, ast.Call)
+                        and getattr(inner.func, "id", None) == "bin_the_junk"
+                        and binned is None):
+                    binned = inner.lineno
+                # THE GROWTH MEASUREMENT, which is the assignment to `grew` -
+                # not just any pack_item_count call. hand_in makes two, and
+                # the first is the BASELINE taken before a single deed
+                # changes hands, so comparing against that one passed however
+                # early the binning was moved.
+                if (isinstance(inner, ast.Assign) and grew is None
+                        and [t for t in inner.targets
+                             if getattr(t, "id", None) == "grew"]):
+                    grew = inner.lineno
+            check("the hand-in bins what it earned", binned is not None, True)
+            check("the growth is measured at all", grew is not None, True)
+            check("and the binning comes after it",
+                  grew is not None and binned is not None and grew < binned,
+                  True)
+            break
+    else:
+        check("hand_in exists", False, True)
+
+
+def test_a_pack_that_fills_mid_hand_in_bins_before_it_travels(m):
+    """The cheapest slots first: the forges are junk and the bin is in the
+    pack, so no travel is needed to free them - and on a hand-in that has
+    paid out a forge per deed that is most of the missing room."""
+    saved, seen = _handin_world(m, rooms=[0], freed_by_storage=True)
+    inner = {k: m[k] for k in ("bin_the_junk",)}
+    try:
+        m["bin_the_junk"] = lambda why="": (seen["said"].append("binned")
+                                            or 3)
+        npc = m["handin_deposit_trip"](StubNpc(), 4)
+    finally:
+        for k, v in inner.items():
+            m[k] = v
+        for k, v in saved.items():
+            m[k] = v
+
+    said = seen["said"]
+    at_bin = said.index("binned") if "binned" in said else -1
+    at_room = max([i for i, s in enumerate(said)
+                   if "no trip needed" in s] or [-1])
+    check("it binned", at_bin >= 0, True)
+    check("before emptying the carried storage",
+          0 <= at_bin < at_room, True)
+    check("it never travelled", seen["travelled"], [])
+    check("and says the bin was part of it",
+          any("the bin and the carried storage were enough" in s
+              for s in seen["said"]), True)
+    check("carrying on with the same NPC", npc is not None, True)
 
 
 def main():

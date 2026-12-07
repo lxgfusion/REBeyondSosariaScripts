@@ -31,10 +31,14 @@ A creature is attacked only when ALL of these hold:
   * it is not a species you hold an unfilled deed for - that is quarry
   * its tooltip does not say tame, bonded or summoned
 
-Small things get Magic Arrow (the spell UO players call "magic missile");
-anything with SPELL_BIG_HITS hit points or more, or anything the tables cannot
-size, gets Energy Bolt. A Magic Arrow fight that is not getting anywhere is
-upgraded to Energy Bolt mid-fight.
+Everything gets Magic Arrow (the spell UO players call "magic missile") -
+SINGLE_SPELL_ONLY. It is faster than Energy Bolt and kills anything this
+character goes near. Two or more attackers at once get one Wildfire instead
+of one fight each. The sizing tables are still read and still say which
+creatures are big; they just no longer pick the spell.
+
+Something the server will not let us target - a hill or a mountain between us
+and it - is answered by MOVING, not by casting again. See LOS_RECOVER.
 
 If your hit points drop below ESCAPE_HITS_PCT the script leaves through
 ESCAPE_COMMAND, waits to heal, and carries on from the next rune.
@@ -83,7 +87,7 @@ import time
 # loaded script even after the file on disk changes, and two debugging rounds
 # have already been spent on a bug that was fixed on disk but not in the folder
 # Razor reads. If this line does not say what you expect, hit Reload.
-SCRIPT_VERSION = "2026-10-25.7"
+SCRIPT_VERSION = "2026-11-02.1"
 
 
 # =============================================================================
@@ -157,6 +161,32 @@ DEED_PROGRESS_FIELDS = ["filled", "progress", "amount"]
 
 # Ignore deeds that are already full - they cannot take another animal.
 SKIP_FULL_DEEDS = True
+
+# -----------------------------------------------------------------------------
+# CASHING A FULL ORDER
+#
+# A full order is double-clicked. Inspected 2026-10-30:
+#
+#     Name: A Taming Order   ItemID 0x2258   hue 0x0783   1 stone, Amount 1
+#     Tooltip: A Taming Order / Weight: 1 Stone
+#              / "Level: 2Creature Type: White WolfFilled: 4..."
+#
+# Note the tooltip arrives RUN TOGETHER, which is what split_runtogether is
+# for - "Filled: 4/4" is read out of it by deed_progress, the same reader the
+# hunt list already uses to drop full deeds. Nothing new parses this.
+#
+# WHAT THE DOUBLE-CLICK DOES IS THE SERVER'S BUSINESS. This presses it and
+# says so; it does not assume a gump opens, a reward lands or the deed
+# vanishes. A deed still in the pack afterwards is not clicked again - see
+# _cashed - so an order that needs something else done to it costs one click,
+# not one per pass for the rest of the run.
+CASH_FULL_DEEDS = True
+
+# ms to wait after each double-click, for whatever it opens or hands over.
+CASH_PAUSE_MS = 1200
+
+# Most to click in one pass. 0 = no limit.
+CASH_MAX_PER_PASS = 0
 
 # How far up the container chain to look when deciding if an item is yours.
 MAX_CONTAINER_DEPTH = 6
@@ -287,6 +317,48 @@ THREAT_NEVER_WORDS = []
 
 SCAN_RANGE = 18          # tiles; how far out to look for candidates
 
+# -----------------------------------------------------------------------------
+# REACHING FOR SOMETHING AT THE EDGE OF THE SCREEN
+#
+# You can see a name on screen and the script ignores it, because SCAN_RANGE
+# is narrower than what the client actually knows about.
+#
+# THERE IS NO GUESSING AT SCREEN POSITIONS HERE, and none is needed. If the
+# client is drawing the name, the server has sent that mobile and Razor holds
+# it with an exact Position - so widening the filter hands us real
+# coordinates to walk to, which is strictly better than working back from
+# where a label appeared.
+#
+# Used ONLY when nothing is in SCAN_RANGE. Close work is unchanged: the near
+# list is still built first and still taken nearest-first, so a far creature
+# can never pull the script away from one at its feet.
+FAR_SCAN_ENABLED = True
+
+# Deliberately generous, and that costs nothing. Razor can only return what
+# the server has already sent the client, so asking for 30 does not invent
+# creatures at 30 - it just stops us capping below whatever this shard's
+# update range turns out to be. The walk is bounded by APPROACH_TIMEOUT.
+FAR_SCAN_RANGE = 30
+
+# -----------------------------------------------------------------------------
+# A CREATURE THAT BLINKS OUT OF THE LIST
+#
+# At the edge of what the client knows, a creature drops out of Razor's list
+# for a step or two - behind a rise, or one tile past the update range. That
+# is exactly where the far scan finds things, so without this the feature
+# above would be maddening: spot it at 22 tiles, take three steps, lose it.
+#
+# So when it vanishes mid-walk, go to where it WAS and look again, instead of
+# giving up the moment it blinks.
+LOST_WALK_ENABLED = True
+
+# Legs of walking allowed per approach before it really is gone.
+LOST_WALK_TRIES = 3
+
+# Once this close to the last place it was seen and it is still not there, it
+# has genuinely moved on - walking further is chasing a ghost.
+LOST_WALK_CLOSE = 3
+
 # Stay glued to the target. The server re-checks range on every taming tick and
 # also wants line of sight, so being adjacent is the only reliably safe distance
 # - trailing at 3-4 tiles loses attempts to terrain and to the creature bolting.
@@ -306,8 +378,157 @@ MAX_TAME_ATTEMPTS = 25   # attempts per creature before giving up on it
 # closer cannot fix a wall - before this, the script tried 25 times.
 TAME_MAX_BLOCKED = 2
 
+# A creature the script never actually CAST at is written off for the rest of
+# the run, not just for this spot.
+#
+# The case is housing. A creature inside a house is in line of sight, so it is
+# a perfectly good candidate - but no walk reaches it, so the script spends an
+# approach on it, concludes "unreachable", and never issues a single
+# "Animal Taming" at it. Razor's ignore list covers that until the next lap
+# clears it (see one_lap), and then the same animals are walked at again, and
+# again, every lap, for as long as the run lasts.
+#
+# So "we never got as far as trying" is kept separately from Razor's list and
+# survives Misc.ClearIgnore(). A creature that WAS cast at is not on it: being
+# blocked, contested or out of time are all things that change, and those stay
+# on the per-lap list exactly as before.
+#
+# False puts the old behaviour back - every creature reconsidered each lap.
+DROP_NEVER_ATTEMPTED = True
+
 # Hard ceiling on one creature, whatever else happens.
 TAME_CREATURE_MAX_MS = 180000
+
+# ms from FINDING a creature to the first tame actually going at it.
+#
+# This is a watchdog, and it deliberately does not care WHY. Every other guard
+# here bounds one named failure - the walk (APPROACH_TIMEOUT), the blocked
+# replies (TAME_MAX_BLOCKED), the attempts (MAX_TAME_ATTEMPTS), the whole
+# creature (TAME_CREATURE_MAX_MS, three minutes) - and housing kept finding
+# ways between them. Peacemaking retries, a walk that ends "close enough"
+# through a wall, a target cursor that never arrives: each is bounded on its
+# own and they add up to minutes on an animal that is never cast at once.
+#
+# So the rule is the simple one: if no tame has been cast at a creature within
+# this long of picking it, it is written off and the next one is taken. The
+# clock covers the walk and the calming, because those are where the time goes.
+#
+# 0 disables it and leaves the per-failure guards as the only bounds.
+TAME_FIRST_ATTEMPT_MS = 30000
+
+# Say "ignore" in game and whatever is being worked right now is written off
+# for the rest of the run, and the next animal is taken.
+#
+# The watchdog above catches the case nobody is watching. This is for the one
+# you ARE watching - you can see it is never going to work before thirty
+# seconds have proved it.
+#
+# It goes on the same run-long list as a creature that was never cast at
+# (DROP_NEVER_ATTEMPTED), so Misc.ClearIgnore() at the top of the next lap
+# does not bring it back.
+IGNORE_ENABLED = True
+
+# -----------------------------------------------------------------------------
+# LEAVE OTHER TAMERS' WORK ALONE
+#
+# A creature with a player standing over it is almost certainly being tamed by
+# them. Taking it is both rude and wasted effort - whoever lands the last
+# attempt gets it, and the other one spent minutes for nothing.
+#
+# A PLAYER IS TOLD BY ITS TOOLTIP. Every player on this shard carries a
+# "PvM Rank:" line - confirmed from the Mobile Inspector, 2026-10-30:
+#
+#     Name: Lord Fred Kruger [MYND]   MobileID 0x025D   Notoriety 2
+#     Tooltip: PvM Rank: Overlord / Weight: 14 / Stat Cap: 325 / ...
+#
+# Body alone is not enough: plenty of NPCs wear the same bodies, and notoriety
+# does not separate them either - that player is blue, like most townsfolk.
+# The rank line is the one thing only a player has.
+AVOID_OTHER_TAMERS = True
+
+# Matched lowercased against the name-plus-tooltip that mobile_tooltip builds.
+PLAYER_TOOLTIP_MARK = "pvm rank:"
+
+# Tiles between a player and a creature for the creature to count as theirs.
+#
+# The server lets a tame be opened from 3 tiles, so anyone inside that could
+# be working it; 4 allows for one of them having just stepped. Larger means
+# walking past animals because somebody is in the area, which is not the same
+# thing as them taming it.
+AVOID_PLAYER_TILES = 4
+
+# Player bodies, so a tooltip is only loaded for mobiles that could BE one -
+# reading one for every rat in range would cost a round trip each.
+#
+#     0x0190/0x0191  human male / female
+#     0x025D/0x025E  elf male / female   (0x025D is the inspected player above)
+#     0x029A/0x029B  gargoyle male / female
+PLAYER_BODIES = [0x0190, 0x0191, 0x025D, 0x025E, 0x029A, 0x029B]
+
+# Matched on the WHOLE spoken line, never as a substring. "ignore" is an
+# ordinary word and a passer-by using it must not throw away the creature you
+# are halfway through taming. Case and trailing punctuation are ignored.
+IGNORE_PHRASES = ["ignore"]
+
+# Only the character running THIS copy may say it, confirmed on the journal
+# entry's Serial - names are not unique, and global chat puts "System" in the
+# Name field with the real speaker buried in the text.
+IGNORE_SELF_ONLY = True
+
+# Log any line that LOOKED like the word but was refused, and say which test
+# refused it. Without this a listener that is not matching is indentical, from
+# the outside, to one that is never polled - and both look like "I said it and
+# nothing happened".
+IGNORE_EXPLAIN = True
+
+# -----------------------------------------------------------------------------
+# "SKIP" - leave this whole rune and recall to the next
+#
+# The same word harvest_runner takes, doing the same job: a spot that has
+# nothing left on it, or that you are only passing through while testing,
+# does not have to be waited out. SPOT_IDLE_MS is a quiet timer and it does
+# not know an area is empty - you do.
+#
+# IGNORE drops ONE ANIMAL and carries on here. SKIP leaves the whole rune.
+SKIP_ENABLED = True
+SKIP_PHRASES = ["skip"]
+SKIP_SELF_ONLY = True
+
+# -----------------------------------------------------------------------
+# CONFIG - THE WATCH WINDOW
+# -----------------------------------------------------------------------
+# A small window in the corner showing what the script has hold of right
+# now and exactly where it is:
+#
+#     FillTameDeeds - what it has hold of
+#     working  a white wolf  0x000886C6  body 0x0025  at 4035,543,0
+#              me at 4040,548,10  flat 5  dZ -10  land 10
+#     unreachable - on a house  a hind  0x00112233  at 4203,677,7 ...
+#
+# WHY IT EXISTS. "It is not registering that the animal is unreachable" is a
+# question about what the script THINKS it is working, and a journal that
+# scrolls past is a poor place to answer it. The newest line is at the top
+# and stays there until the next detection.
+#
+# WHAT TO LOOK FOR. A serial of 0x40000000 or higher is an ITEM - a rug, a
+# decoration, something lying on the ground - not a creature, and the line
+# says so in as many words. dZ is the height difference, which is the half
+# of "distance" that Player.DistanceTo does not measure.
+#
+# It is read-only: no buttons, nothing waits on it, and right-clicking it
+# closes it. Drag it where you want it - it is only moved back to WATCH_X /
+# WATCH_Y when its contents change, which is when it redraws.
+WATCH_GUMP = True
+WATCH_GUMP_ID = 0x46544457      # "FTDW" - its own, shared with nothing
+WATCH_X = 20                    # where it first appears, in screen pixels
+WATCH_Y = 40
+WATCH_WIDTH = 440
+WATCH_ROWS = 4                  # how many DETECTIONS stay on screen
+# A detection is longer than one line at that width, so it wraps onto a
+# second, indented. This is how many characters fit on a line - the label
+# font is not fixed-width, so it is a conservative guess rather than a
+# measurement, and a line that overruns is cropped rather than spilling.
+WATCH_CHARS = 72
 
 # WHO IS SOMEBODY'S PET - the TOOLTIP decides, not the colour.
 #
@@ -352,6 +573,183 @@ IDLE_PAUSE = 1000        # pause when there is nothing to do
 STUCK_LIMIT = 8          # identical-position steps before declaring unreachable
 SETTLE_STEPS = 6         # steps at the fallback distance before accepting it
 STALL_STEPS = 40         # steps without getting any closer before giving up
+
+# GIVE UP ON ANYTHING THAT HAS NOT TAKEN US ANYWHERE IN THIS LONG.
+#
+# Every other guard here counts STEPS, and they all quietly assume the steps
+# keep coming. This one watches the only thing you can actually see on
+# screen: where the character is standing.
+#
+# GROUND COVERED, NOT "DID THE TILE CHANGE". The first version of this reset
+# its clock whenever the position differed from the step before, which is
+# why it never once fired on the roof corner: the pathfinder shuffles a tile
+# back and forth for ever, so the position differs EVERY step and the clock
+# is reset every step. It looked, from inside the script, exactly like
+# walking. The anchor below only moves when the character gets
+# STILL_MOVED_TILES away from it, so pacing two tiles now reads as what it
+# looks like from outside - standing still (seen 2026-10-31).
+STILL_GIVE_UP_MS = 30000
+STILL_MOVED_TILES = 3    # net tiles from the anchor that count as going somewhere
+
+# A PATHFINDER THAT DOES NOT COME BACK.
+#
+# PathFinding.Go walks the WHOLE route before it returns, and on ground it
+# cannot work with - a house roof, a tile the server keeps refusing - it
+# retries and resyncs rather than failing. No line of this script runs while
+# it is in there. That is why "skip" and "ignore" did nothing on that roof
+# corner: the words were sitting in the journal the whole time, but no poll
+# was running to read them, and neither was the clock above.
+#
+# So every call is timed. One that burns real time and leaves the character
+# exactly where it found them is counted as a refusal, and after
+# PATHFIND_REFUSALS in a row the pathfinder is not asked again for this
+# creature - single steps are used instead, which cannot block. Any call
+# that actually moves us clears the count.
+# SECONDS PathFinding.Go IS ALLOWED FOR ONE LEG.
+#
+# This is the proper cap, and harvest_runner has had it since the same bug
+# was chased there through three rounds of "add a timeout" that were all on
+# the wrong side of the blocking call. Route.Timeout left unset means -1 in
+# Razor: no limit. Setting it is what makes every guard in this file able to
+# run at all.
+#
+# One LEG, not the journey - approach() calls this repeatedly and keeps its
+# own budget between legs.
+#
+# THIS NUMBER IS THE ANSWER TO "why did skip take a moment to land". Nothing
+# in this script runs while Go is inside a leg, so the longest a spoken word
+# can sit unheard is one leg. Everything else that could swallow one has been
+# closed; this is the floor. Lower it and walking gets choppier on long open
+# runs, because a leg that WAS going to finish gets cut off.
+PATH_LEG_TIMEOUT_S = 3.0
+
+# And the backstop, for a build whose Route has no usable Timeout - which is
+# why the warning below is worth printing rather than swallowing.
+PATHFIND_SLOW_MS = 3000      # a Go longer than this that moved us nowhere
+PATHFIND_REFUSALS = 2        # of those in a row before the pathfinder is dropped
+
+# PACING ON THE SPOT COUNTS AS STUCK.
+#
+# STUCK_LIMIT only catches a character that does not move AT ALL. On the
+# corner of a house with the animal inside it, the pathfinder shuffles one
+# tile back and forth for ever: the position changes every step, so `stuck`
+# resets every step and never trips, and the walk runs until STALL_STEPS or
+# the 30s watchdog - a full half-minute per animal, which is what standing
+# on a roof corner looks like (seen 2026-10-30).
+#
+# So tiles already stood on during THIS walk are counted. A genuine detour
+# round an obstacle visits NEW ground and is not punished by this; pacing
+# the same two tiles is not a detour.
+OSCILLATE_ENABLED = True
+OSCILLATE_LIMIT = 6      # revisits of already-trodden tiles before giving up
+
+# -----------------------------------------------------------------------------
+# UNDER THE MAP
+#
+# A creature can sit at the same X,Y as you and be nowhere near you, because
+# its Z puts it under the world. The scan finds it, Player.DistanceTo says
+# "adjacent" - it measures X and Y ONLY - and the script then spends its
+# whole budget walking at something it can never stand next to.
+#
+# THE MAP IS ASKED, NOT GUESSED AT. Statics.GetLandZ gives the real height of
+# the land at any tile, out of the client's own map files, and nothing stands
+# below the land it is on. So the test is simply:
+#
+#     the creature's Z is below the ground at the creature's OWN tile
+#
+# This replaces a guess that compared the creature's Z against the
+# CHARACTER'S, with tolerances either way and a hard floor at 0. That was
+# wrong in two directions at once: it skipped animals on hills, and in an
+# area whose ground is genuinely below 0 it refused perfectly reachable ones.
+# Asking the map needs no tolerance for terrain, works at any ground height
+# including negative, and does not care where the character is standing.
+#
+# STATICS ARE NOT CONSULTED, and do not need to be: a house floor or a bridge
+# only ever RAISES the walkable surface above the land, never lowers it, so
+# the land is the correct floor for "you cannot be below this". A creature on
+# an upper storey is ABOVE the land, not below it, and is left to the
+# ordinary walk guards.
+UNDER_MAP_ENABLED = True
+
+# Slack below the land height before a creature counts as under the map.
+# A tile's corners sit at different heights and the server reports a Z
+# somewhere in that range, so a few units of give stops a creature on sloped
+# ground reading as buried.
+UNDER_LAND_TOLERANCE = 4
+
+# -----------------------------------------------------------------------------
+# HOUSES
+#
+# A creature inside a house, under its floor or up on its steps is not
+# reachable from the street, and the script has no way of knowing that from
+# distance alone: Player.DistanceTo measures X and Y and knows nothing about
+# walls. So the scan finds it a few tiles away, the walk sets off, and the
+# character rubber-bands off somebody's front steps at an animal that is not
+# even drawn on screen.
+#
+# THE CLIENT IS ASKED, NOT GUESSED AT. Statics.CheckDeedHouse(x, y) says
+# whether a tile is covered by a house, read out of the multis the client has
+# already loaded. No house signs to find, no bounding boxes to build, no
+# radius to tune - and it covers the whole plot, not just the walls, which is
+# what the steps and the porch are.
+#
+# The same lookup is applied to the KILL scan. A monster inside a house
+# cannot reach you either, and chasing one wastes the whole spot in exactly
+# the same way.
+HOUSE_SKIP_ENABLED = True
+
+# Skip it even when the character is standing on a house as well - which is
+# what has happened whenever you land on a roof or a porch.
+#
+# True is the deliberate default. Inside your own walls everything IS
+# reachable, so there is a real case for False; but the reports that led
+# here were all of a character ON the house geometry reaching at something
+# inside it, and that case is far more common than taming indoors.
+HOUSE_SKIP_SHARED = True
+
+# -----------------------------------------------------------------------------
+# SOMETHING IT CANNOT SEE
+#
+# The general form of the same complaint, and the honest one: the script
+# picks a creature that is not drawn on screen, and spends its budget
+# reaching at it. A house is one cause; a floor, a cliff shelf or a cellar
+# are others, and guessing at WHICH from a Z coordinate was exactly the
+# mistake that cost the last two rounds.
+#
+# So the client is asked the question directly - the same line-of-sight
+# check the kill side already uses.
+#
+# ONLY FROM CLOSE UP. At fifteen tiles "no line" is just as likely to be a
+# hill the walk would happily go round, and refusing those would throw away
+# perfectly good animals. From four tiles it means something solid is
+# between you and it, which is what an animal inside a house looks like
+# from the street - and is precisely the case where no amount of further
+# walking helps.
+TAME_SIGHT_ENABLED = True
+TAME_SIGHT_RANGE = 4     # only ask once we are this close
+TAME_SIGHT_TRIES = 2     # no-line answers in a row before writing it off
+
+# -----------------------------------------------------------------------------
+# WALK ROUND A PLOT, NOT ONTO IT
+#
+# WHAT THIS CAN AND CANNOT DO. Razor's pathfinder picks its own route and
+# takes no exclusions, so the only lever a script has is WHERE IT AIMS. That
+# turns out to be the lever that matters: steps, porches and plot tiles are
+# walkable, so a destination on the near side of a house is an invitation to
+# stand on the steps and rubber-band at a door that will not open.
+#
+# So no walk is ever aimed at a tile within HOUSE_CLEARANCE of a plot. When
+# the tile we wanted is inside that cordon, the nearest tile outside it is
+# used instead - which puts the character beside the house rather than on
+# it, and leaves the pathfinder free to find its own way round.
+HOUSE_WALK_AROUND = True
+HOUSE_CLEARANCE = 2      # tiles of clear ground to keep between us and a plot
+
+# How far from the wanted tile to look for one outside the cordon before
+# giving up and aiming where we meant to. Rings are searched outwards, so
+# the first answer found is the closest one.
+HOUSE_DETOUR_RANGE = 6
+
 CONTESTED_BACKOFF = 5000 # ms to wait when another tamer has the same beast
 
 # Print what the pack scan sees and every journal line the deed produces.
@@ -534,6 +932,51 @@ SPELL_RANGE = 10
 KILL_WAIT_FOR_MS = 4000
 
 # ---------------------------------------------------------------------------
+# NO LINE OF SIGHT - a hill or a mountain in the way
+#
+# "That target cannot be seen." Terrain, not distance: the creature is eight
+# tiles off across a mountain shoulder, the scan finds it (the scan does not
+# care about terrain) and every cast is refused.
+#
+# STEPPING TOWARDS IT IS THE WRONG ANSWER, and that is what this used to do.
+# A mountain face is not walkable, so the step does not happen at all - the
+# character stands on the spot, three casts are refused, the fight is given
+# up, and then the next lap's Misc.ClearIgnore() puts the creature back in
+# the scan and the whole thing runs again. That is what held the script up.
+#
+# So: GO ROUND. Sidestep along the face first - that is what clears a
+# shoulder of rock, and it keeps the distance that was walked to get to spell
+# range - then try in and out along the line, asking the client after each
+# move whether it can see the creature from there.
+#
+# The move is the PATHFINDER, not a single step. Only the pathfinder walks
+# AROUND an obstacle. The standing objection to it here (PathFinding.Go walks
+# to the tile beside the creature and does not stop on the way) does not
+# apply, because it is being sent to a tile WE picked, at a distance we
+# picked - never to the creature.
+LOS_RECOVER = True
+
+# Refused casts per fight before the creature is written off for this spot.
+LOS_GIVE_UP = 3
+
+# Tiles to try per refusal, and the longest to spend walking between them.
+LOS_MOVE_TRIES = 4
+LOS_MOVE_MS = 12000
+
+# How far to step sideways, in order. Small first: a corner usually only
+# needs a tile or two, and a short walk is cheap to be wrong about.
+LOS_SIDE_STEPS = [2, 4, 6]
+
+# And in / out along the line to it - over the rise, or back for a flatter
+# angle. Bounded by SPELL_RANGE and KITE_MIN like everything else, so "in"
+# can never become walking into its reach.
+LOS_LINE_STEPS = [2, 3]
+
+# RangeMax for the one-serial sight probe. Never leave a filter's range unset
+# (CLAUDE.md); this only has to cover anything we might be shooting at.
+LOS_PROBE_RANGE = 20
+
+# ---------------------------------------------------------------------------
 # KEEPING YOUR DISTANCE - the band COVFarm holds, at spell range
 #
 # The same scheme as COVFarm.py's POSITIONING section, with the band moved
@@ -581,6 +1024,29 @@ SPELL_UNKNOWN_IS_BIG = True
 # If this many Magic Arrows have landed and it is still above this much
 # health, it was bigger than the table said - switch to Energy Bolt.
 SPELL_UPGRADE_AFTER = 4
+
+# Cast SPELL_SMALL at a single creature and nothing else, ever.
+#
+# Magic Arrow is faster to cast than Energy Bolt and 4 mana against 20, and on
+# this shard's Spell Damage Increase it kills anything you are likely to be
+# standing next to (user, 2026-10-30). A bolt is slower, costs five times as
+# much and buys nothing.
+#
+# This overrides BOTH routes to the big spell, which is the point - setting
+# SPELL_BIG_HITS high only closes one of them:
+#
+#   pick_spell()  sizing a creature by hit points, or by SPELL_UNKNOWN_IS_BIG
+#                 when the table does not know it
+#   the upgrade   four arrows in and still above SPELL_UPGRADE_HEALTH_PCT
+#
+# The machinery for both is left in place and switched off here, rather than
+# deleted: the sizing table is what tells you a creature is big, which is
+# worth keeping even when the answer no longer changes the spell.
+#
+# A CROWD IS A DIFFERENT QUESTION and is not affected - see WILDFIRE_ENABLED.
+# That is chosen because there is more than one of them, not because any one
+# of them is large.
+SINGLE_SPELL_ONLY = True
 SPELL_UPGRADE_HEALTH_PCT = 60
 
 KILL_MAX_CASTS = 20               # per creature
@@ -1446,7 +1912,53 @@ SPELL_TABLE = [
 
 # Area spells hit everything around them, which during a tame includes your own
 # target. Off by default for that reason.
+#
+# This governs the DAMAGE TABLE only - which spell is picked to kill one
+# creature. Wildfire below is a separate thing: a deliberate answer to a crowd,
+# chosen because it is a crowd, not because the table rated it highest.
 ALLOW_AREA_SPELLS = False
+
+# -----------------------------------------------------------------------------
+# WILDFIRE - the answer to being swarmed
+#
+# Fighting a pack one at a time means every one of them is hitting you for the
+# whole fight. Wildfire is a field: it burns everything standing in it, so a
+# crowd costs one cast instead of one fight each.
+#
+# IT WILL ALSO BURN THE ANIMAL YOU ARE TAMING. That is not a bug and it is the
+# same reason ALLOW_AREA_SPELLS is False - you stand adjacent to your quarry to
+# tame it, so anything that reaches the things attacking you reaches it too.
+# The trade is deliberate: losing one animal beats being killed by five, and a
+# dead quarry is re-tamed next lap. Set WILDFIRE_SPARE_QUARRY = True to refuse
+# the cast whenever the quarry is inside the blast instead, which in practice
+# means it almost never fires.
+#
+# Wildfire is SPELLWEAVING - checked in ServUO, Scripts/Spells/Spellweaving/
+# Wildfire.cs - and spellweaving needs an arcane focus in the pack. Without
+# one the cast simply fails; cast_at reports it and the ordinary fight carries
+# on, so a character without a focus loses nothing but the attempt.
+WILDFIRE_ENABLED = True
+
+# How many attackers it takes to be worth a field. 2 is "more than one".
+WILDFIRE_MIN_ENEMIES = 2
+
+# Mana to keep back for it. ServUO prices Wildfire at 50.
+WILDFIRE_MANA = 50
+
+# ms between casts. The field lasts a while and stacking them on one spot adds
+# nothing - this stops a swarm that keeps arriving draining you dry.
+WILDFIRE_COOLDOWN_MS = 15000
+
+# Tiles the field is assumed to cover, used only to decide whether the quarry
+# is inside it when WILDFIRE_SPARE_QUARRY is on.
+WILDFIRE_BLAST_TILES = 3
+
+# Refuse to cast when the creature being tamed is inside the blast. Off,
+# because standing next to the quarry is what taming IS - see the note above.
+WILDFIRE_SPARE_QUARRY = False
+
+WILDFIRE_SPELL = "Wildfire"
+WILDFIRE_SCHOOL = "spellweaving"
 
 _RESIST_ORDER = ["physical", "fire", "cold", "poison", "energy"]
 
@@ -1738,7 +2250,32 @@ def approach_tile(mob):
     return (mob.Position.X + ox, mob.Position.Y + oy)
 
 
+# How many timed-out-and-went-nowhere calls in a row. See PATHFIND_REFUSALS.
+_pathfind_refused = [0]
+
+# Said once, not once per leg.
+_timeout_warned = [False]
+
+
+def reset_pathfinder():
+    """Trust the pathfinder again. Called when a new creature is picked up."""
+    _pathfind_refused[0] = 0
+
+
+def pathfinder_usable():
+    """False once the pathfinder has proved it only blocks here."""
+    return _pathfind_refused[0] < PATHFIND_REFUSALS
+
+
 def pathfind_to(x, y):
+    """One pathfinder call, timed.
+
+    The timing is the point. PathFinding.Go is the one call in this script
+    that can hold the whole thing for minutes, and while it does, nothing
+    hears "skip", nothing hears "ignore", and no clock runs.
+    """
+    before = here()
+    started = time.time()
     route = PathFinding.Route()
     route.X = x
     route.Y = y
@@ -1747,7 +2284,41 @@ def pathfind_to(x, y):
     route.IgnoreMobile = True
     route.UseResync = True
     route.DebugMessage = False
-    return PathFinding.Go(route)
+
+    # Setting an attribute Razor's Route does not have raises, and a
+    # .NET-backed object rejects a value of the wrong type outright. Neither
+    # is worth taking the script down for - without the timeout the guards
+    # below are weaker, not gone.
+    try:
+        route.Timeout = PATH_LEG_TIMEOUT_S
+    except Exception as err:
+        if not _timeout_warned[0]:
+            _timeout_warned[0] = True
+            log("PathFinding.Route has no usable Timeout on this build (%s). "
+                "Walking still works, but a blocked walk now relies on the "
+                "slow-call count rather than the leg timeout." % err, HUE_WARN)
+
+    try:
+        result = PathFinding.Go(route)
+    except Exception as err:
+        # A pathfinder that throws must not end the run. It happens against
+        # bad destinations, and every caller already treats "did not get
+        # there" as an ordinary outcome.
+        debug("PathFinding.Go failed for %d,%d: %r" % (x, y, err), HUE_WARN)
+        result = False
+    spent = (time.time() - started) * 1000.0
+
+    after = here()
+    if after is not None and before is not None and after != before:
+        _pathfind_refused[0] = 0
+    elif spent >= PATHFIND_SLOW_MS:
+        _pathfind_refused[0] += 1
+        debug("The pathfinder spent %.1fs and moved us nowhere (%d in a row)."
+              % (spent / 1000.0, _pathfind_refused[0]), HUE_WARN)
+        if not pathfinder_usable():
+            log("The pathfinder is only blocking here - walking by hand "
+                "instead so the script keeps listening.", HUE_WARN)
+    return result
 
 
 # =============================================================================
@@ -1962,6 +2533,11 @@ def scan_deeds(full=False):
     skipped_skill = []
 
     for item in items:
+        # Hear only - never break. A half-read pack would leave the hunt
+        # list wrong, and the flags are sticky, so the word is spent by
+        # whoever can act on it the moment this returns. A full scan is
+        # one tooltip per item and there can be hundreds.
+        hear_commands()
         text = item_text(item)
         if not looks_like_deed(text):
             continue
@@ -2011,10 +2587,87 @@ def scan_deeds(full=False):
     return len(_active)
 
 
+# Serials already double-clicked this run. A deed that survives the click is
+# not clicked again: whatever it wanted, clicking it harder is not the answer.
+_cashed = set()
+
+
+def forget_cashed():
+    """Only a run start calls this."""
+    _cashed.clear()
+
+
+def full_deeds_in_pack():
+    """Every completed order in the pack, as (item, species name, filled, cap).
+
+    Read with the SAME helpers the hunt list uses - item_text, looks_like_deed
+    and deed_progress - so a deed this can see is a deed scan_deeds can see,
+    and the two can never disagree about what "full" means.
+    """
+    out = []
+    graphics = _deed_graphics if (NARROW_RESCAN and _deed_graphics) else None
+    for item in pack_items(graphics):
+        hear_commands()         # a tooltip each; hear, do not abandon
+        try:
+            if int(item.Serial) in _cashed:
+                continue
+        except Exception:
+            continue
+        text = item_text(item)
+        if not looks_like_deed(text):
+            continue
+        progress = deed_progress(text)
+        if not progress or progress[0] < progress[1]:
+            continue
+        species = species_from_deed(text)
+        out.append((item, species["name"] if species else "unknown",
+                    progress[0], progress[1]))
+    return out
+
+
+def cash_full_deeds():
+    """Double-click every completed order in the pack. How many were clicked."""
+    if not CASH_FULL_DEEDS:
+        return 0
+    try:
+        full = full_deeds_in_pack()
+    except Exception as err:
+        debug("could not look for full orders: %r" % (err,), HUE_WARN)
+        return 0
+    if not full:
+        return 0
+
+    used = 0
+    for item, name, filled, capacity in full:
+        if CASH_MAX_PER_PASS and used >= CASH_MAX_PER_PASS:
+            break
+        try:
+            serial = int(item.Serial)
+        except Exception:
+            continue
+        # Recorded BEFORE the click, not after. If the click throws, or the
+        # client dies between the two, the alternative is a deed clicked
+        # again on every pass for the rest of the run.
+        _cashed.add(serial)
+        log("Taming order for %s is full (%d/%d) - opening it."
+            % (name, filled, capacity), HUE_GOOD)
+        try:
+            Items.UseItem(serial)
+        except Exception as err:
+            log("  could not open it: %r" % (err,), HUE_WARN)
+            continue
+        used += 1
+        sleep_ms(CASH_PAUSE_MS)
+    return used
+
+
 def rescan(reason):
     global _last_scan
     _last_scan = time.time()
     before = sorted(_active)
+    # Before the list is rebuilt, so an order that just filled is opened and
+    # then is not listed as a deed with no room left in it.
+    cash_full_deeds()
     count = scan_deeds()
     after = sorted(_active)
     if after != before:
@@ -2175,14 +2828,448 @@ def is_paragon(mob, text=None):
 # SEARCH
 # =============================================================================
 
-def find_candidates():
-    """Deed-backed species in range, nearest first, ignore-list respected."""
+# Serials the script walked at and never managed to cast at. NOT Razor's
+# ignore list: that one is cleared at the top of every lap on purpose, and
+# this is the thing that must outlive the clearing.
+_never_attempted = set()
+
+
+def forget_never_attempted():
+    """Drop the memory. Only the start of a run calls this - a lap must not,
+    or the whole point of keeping it apart from Razor's list is lost."""
+    _never_attempted.clear()
+
+
+def never_attempted(serial):
+    """Was this creature already walked at without a single cast?"""
+    if not DROP_NEVER_ATTEMPTED:
+        return False
+    try:
+        return int(serial) in _never_attempted
+    except Exception:
+        return False
+
+
+def drop_never_attempted(serial, label):
+    """Write a creature off for the run: we never got as far as trying."""
+    if not DROP_NEVER_ATTEMPTED:
+        return
+    try:
+        _never_attempted.add(int(serial))
+    except Exception:
+        return
+    log("%s was never reachable enough to try - not looking at it again this "
+        "run." % label, HUE_WARN)
+
+
+def z_of(thing):
+    """A mobile's Z, or None if it cannot be read."""
+    try:
+        return int(thing.Position.Z)
+    except Exception:
+        return None
+
+
+def land_z(x, y):
+    """The real height of the land at a tile, or None if it cannot be read.
+
+    Out of the client's own map files, so it is right wherever the character
+    happens to be standing - including ground that sits below 0.
+    """
+    try:
+        return int(Statics.GetLandZ(int(x), int(y), int(Player.Map)))
+    except Exception as err:
+        debug("could not read the land height at %s,%s: %r" % (x, y, err))
+        return None
+
+
+def below_the_map(mob):
+    """Is this creature under the ground at its own tile?
+
+    Nothing stands below the land it is on, so a creature reading lower than
+    the land beneath it is not somewhere that can be walked to.
+
+    A map that cannot be read answers False. Refusing creatures because a
+    lookup failed would do more harm than the thing this guards against.
+    """
+    if not UNDER_MAP_ENABLED:
+        return False
+    theirs = z_of(mob)
+    if theirs is None:
+        return False
+    try:
+        x, y = int(mob.Position.X), int(mob.Position.Y)
+    except Exception:
+        return False
+    ground = land_z(x, y)
+    if ground is None:
+        return False
+    return theirs < ground - UNDER_LAND_TOLERANCE
+
+
+# Answers already had from the client. Houses do not move, and the cordon
+# below asks about the same tiles over and over - 25 lookups per candidate
+# tile, several candidates per leg - so without this the walk would spend
+# more time asking than walking. Dropped when the spot is left.
+_house_tiles = {}
+HOUSE_CACHE_MAX = 20000
+
+
+def where(thing):
+    """Serial, body and POSITION of whatever is being worked, as one line.
+
+    Printed beside every "found" and every giving-up line, because the one
+    question a log cannot answer after the fact is WHICH thing on screen the
+    script had hold of. Read it against Razor's inspector:
+
+        found  a white wolf  0x000886C6 body 0x0025  at 4035,543,0
+               me at 4040,548,10  flat 5  dZ -10
+
+    A serial of 0x40000000 or higher is an ITEM, not a creature - a rug, a
+    decoration, something lying on the ground - and nothing in this script
+    should ever have been walking at one. dZ is the height difference, which
+    is the half of "distance" that Player.DistanceTo does not measure and
+    that cost a whole round of chasing animals under the world.
+
+    Never raises: a diagnostic that can end the run is worse than no
+    diagnostic.
+    """
+    try:
+        serial = int(getattr(thing, "Serial", 0) or 0)
+    except Exception:
+        serial = 0
+    body = getattr(thing, "Body", None)
+    if body is None:
+        body = getattr(thing, "ItemID", None)
+    try:
+        tx = int(thing.Position.X)
+        ty = int(thing.Position.Y)
+        tz = int(z_of(thing) or 0)
+    except Exception:
+        return "0x%X (position unreadable)" % serial
+
+    parts = ["0x%08X" % serial]
+    if serial >= 0x40000000:
+        parts.append("** AN ITEM, NOT A CREATURE **")
+    if body is not None:
+        try:
+            parts.append("body 0x%04X" % int(body))
+        except Exception:
+            pass
+    parts.append("at %d,%d,%d" % (tx, ty, tz))
+
+    try:
+        px = int(Player.Position.X)
+        py = int(Player.Position.Y)
+        pz = int(z_of(Player) or 0)
+        parts.append("me at %d,%d,%d" % (px, py, pz))
+        parts.append("flat %d" % max(abs(tx - px), abs(ty - py)))
+        parts.append("dZ %+d" % (tz - pz))
+    except Exception:
+        pass
+
+    try:
+        ground = land_z(tx, ty)
+        if ground is not None:
+            parts.append("land %s" % ground)
+    except Exception:
+        pass
+    return "  ".join(parts)
+
+
+# Newest first. Kept apart from the log on purpose: the log is a history
+# and this is a state, and the two want different shapes.
+_watch_rows = []
+
+# The last layout sent. An unchanged window is not re-sent, because sending
+# it again snaps it back to WATCH_X / WATCH_Y and undoes a drag.
+_watch_last = [""]
+
+
+def watch(verdict, thing=None, note=""):
+    """Say what the script has hold of - in the journal AND on screen.
+
+    One call site per detection, so the two can never drift apart. The
+    window is a convenience; the journal line is the record.
+
+    NEVER RAISES AND NEVER WAITS. A diagnostic that can end the run, or
+    that blocks on a gump answer, is worse than no diagnostic - and this
+    one is called from inside the walk, which is the last place in this
+    file that can afford to stop listening.
+    """
+    line = verdict if thing is None else "%s  %s" % (verdict, where(thing))
+    if note:
+        line = "%s  (%s)" % (line, note)
+    log("  " + line, HUE_INFO)
+    if not WATCH_GUMP:
+        return
+    try:
+        # The same detection twice over is one detection. A walk reports
+        # the creature it is working every lap, and without this the window
+        # fills with four copies of the same line and loses the history
+        # that makes it worth having.
+        if not _watch_rows or _watch_rows[0] != line:
+            _watch_rows.insert(0, line)
+        del _watch_rows[max(1, int(WATCH_ROWS)):]
+        draw_watch()
+    except Exception:
+        pass
+
+
+def wrap_watch(text):
+    """One detection as the one or two lines it takes up on screen."""
+    words = str(text).split()
+    out = []
+    line = ""
+    for word in words:
+        nxt = word if not line else line + " " + word
+        if len(nxt) > WATCH_CHARS and line:
+            out.append(line)
+            line = "    " + word         # continuations are indented
+        else:
+            line = nxt
+    if line:
+        out.append(line)
+    return out or [""]
+
+
+def draw_watch():
+    """Redraw the window, if there is anything new to show."""
+    rows = []
+    for index, text in enumerate(_watch_rows):
+        for line in wrap_watch(text):
+            rows.append((index, line))
+    body = "|".join(line for _i, line in rows)
+    if body == _watch_last[0]:
+        return
+    _watch_last[0] = body
+
+    height = 38 + 18 * max(1, len(rows))
+    gd = Gumps.CreateGump(movable=True)
+    Gumps.AddBackground(gd, 0, 0, WATCH_WIDTH, height, 30546)
+    Gumps.AddAlphaRegion(gd, 0, 0, WATCH_WIDTH, height)
+    Gumps.AddLabel(gd, 10, 8, HUE_GOOD, "FillTameDeeds - what it has hold of")
+    y = 30
+    for index, text in rows:
+        Gumps.AddLabelCropped(gd, 10, y, WATCH_WIDTH - 20, 18,
+                              HUE_GOOD if index == 0 else HUE_INFO, text)
+        y += 18
+    Gumps.SendGump(WATCH_GUMP_ID, Player.Serial, WATCH_X, WATCH_Y,
+                   gd.gumpDefinition, gd.gumpStrings)
+
+
+def close_watch():
+    """Take the window away when the run ends."""
+    if not WATCH_GUMP:
+        return
+    try:
+        Gumps.CloseGump(WATCH_GUMP_ID)
+    except Exception:
+        pass
+
+
+def forget_houses():
+    """A new spot is a different neighbourhood. Only work_spot calls this."""
+    _house_tiles.clear()
+
+
+def tile_is_house(x, y):
+    """Is this tile covered by a house? None when the client will not say.
+
+    None and False are kept apart on purpose. False means the client looked
+    and there is no house; None means the lookup is not available on this
+    build, and the callers treat that as "no house" rather than refusing
+    every creature on the map.
+    """
+    try:
+        key = (int(x), int(y))
+    except Exception:
+        return None
+    if key in _house_tiles:
+        return _house_tiles[key]
+
+    if not hasattr(Statics, "CheckDeedHouse"):
+        answer = None
+    else:
+        try:
+            answer = bool(Statics.CheckDeedHouse(key[0], key[1]))
+        except Exception as err:
+            debug("could not ask about a house at %s,%s: %r" % (x, y, err))
+            answer = None
+
+    if len(_house_tiles) >= HOUSE_CACHE_MAX:
+        _house_tiles.clear()
+    _house_tiles[key] = answer
+    return answer
+
+
+def on_a_house(mob):
+    """Is this creature standing on house ground - inside, under or on it?"""
+    if not HOUSE_SKIP_ENABLED:
+        return False
+    try:
+        x, y = int(mob.Position.X), int(mob.Position.Y)
+    except Exception:
+        return False
+    if tile_is_house(x, y) is not True:
+        return False
+    if HOUSE_SKIP_SHARED:
+        return True
+    # Configured to allow taming indoors: only refuse it when WE are not on
+    # house ground, because then there are walls between us.
+    try:
+        ours = tile_is_house(int(Player.Position.X), int(Player.Position.Y))
+    except Exception:
+        ours = None
+    return ours is not True
+
+
+def near_a_house(x, y, clearance=None):
+    """Is this tile a plot tile, or within `clearance` tiles of one?"""
+    if not HOUSE_WALK_AROUND:
+        return False
+    if clearance is None:
+        clearance = HOUSE_CLEARANCE
+    for dx in range(-clearance, clearance + 1):
+        for dy in range(-clearance, clearance + 1):
+            if tile_is_house(x + dx, y + dy) is True:
+                return True
+    return False
+
+
+def ring_tiles(cx, cy, radius):
+    """The tiles exactly `radius` away from (cx, cy), as a square ring."""
+    out = []
+    for dx in range(-radius, radius + 1):
+        for dy in range(-radius, radius + 1):
+            if max(abs(dx), abs(dy)) == radius:
+                out.append((cx + dx, cy + dy))
+    return out
+
+
+def clear_walk_tile(tx, ty):
+    """Where to actually aim, given we want to end up at (tx, ty).
+
+    Unchanged when the tile is already clear of every plot. Otherwise the
+    closest tile outside the cordon, searched in rings so the first one
+    found is the nearest, and tie-broken towards where we stand so the
+    detour is one we can actually walk.
+
+    If nothing within HOUSE_DETOUR_RANGE is clear - a rune inside a village,
+    say - the original tile is returned. Refusing to walk at all would be
+    worse than walking where we meant to.
+    """
+    if not HOUSE_WALK_AROUND:
+        return (int(tx), int(ty))
+    try:
+        tx, ty = int(tx), int(ty)
+    except Exception:
+        return (tx, ty)
+    if not near_a_house(tx, ty):
+        return (tx, ty)
+
+    try:
+        px, py = int(Player.Position.X), int(Player.Position.Y)
+    except Exception:
+        px, py = tx, ty
+
+    for radius in range(1, HOUSE_DETOUR_RANGE + 1):
+        clear = [(x, y) for x, y in ring_tiles(tx, ty, radius)
+                 if not near_a_house(x, y)]
+        if clear:
+            clear.sort(key=lambda t: (max(abs(t[0] - px), abs(t[1] - py)),
+                                      t[1], t[0]))
+            spot = clear[0]
+            debug("%d,%d is inside a house cordon - aiming at %d,%d instead."
+                  % (tx, ty, spot[0], spot[1]))
+            return spot
+    debug("No clear ground within %d tiles of %d,%d - aiming there anyway."
+          % (HOUSE_DETOUR_RANGE, tx, ty), HUE_WARN)
+    return (tx, ty)
+
+def mobile_distance(one, other):
+    """Tiles between two mobiles - Chebyshev, which is what the server uses.
+
+    Player.DistanceTo measures from YOUR character, and the question here is
+    how far a player is from a CREATURE, which is a different pair entirely.
+    """
+    try:
+        return max(abs(int(one.Position.X) - int(other.Position.X)),
+                   abs(int(one.Position.Y) - int(other.Position.Y)))
+    except Exception:
+        return 9999
+
+
+def is_other_player(mob):
+    """A player, and not the one running this script.
+
+    The tooltip is what decides. Body alone is not enough - NPCs wear the same
+    ones - and neither is notoriety, since most players are blue like most
+    townsfolk. Only a player carries the rank line.
+    """
+    try:
+        if int(mob.Serial) == int(Player.Serial):
+            return False
+    except Exception:
+        return False
+    try:
+        if int(mob.Body) not in PLAYER_BODIES:
+            return False
+    except Exception:
+        return False
+    # BOTH SIDES SQUASHED, and that is not belt-and-braces. mobile_tooltip
+    # runs split_runtogether, which inserts a space at every lower-to-upper
+    # seam - so "PvM Rank:" arrives as "pv m rank:" and a literal match on
+    # "pvm rank:" can never succeed. Dropping everything that is not a letter
+    # or a digit from both sides makes the test immune to that, and to
+    # whatever spacing the shard uses.
+    squashed = re.sub(r"[^a-z0-9]+", "", mobile_tooltip(mob))
+    mark = re.sub(r"[^a-z0-9]+", "", (PLAYER_TOOLTIP_MARK or "").lower())
+    return bool(mark) and mark in squashed
+
+
+def nearby_players(range_tiles=None):
+    """Every other player in scan range. [] when the check is switched off.
+
+    `range_tiles` is the scan this is serving, so a creature found by the far
+    scan is still checked for someone standing over it - which it would not
+    be if this always looked only as far as SCAN_RANGE.
+    """
+    if not AVOID_OTHER_TAMERS:
+        return []
+    if range_tiles is None:
+        range_tiles = SCAN_RANGE
+    try:
+        f = Mobiles.Filter()
+        f.Enabled = True
+        f.RangeMax = range_tiles + AVOID_PLAYER_TILES
+        for body in PLAYER_BODIES:
+            f.Bodies.Add(body)
+        found = list(Mobiles.ApplyFilter(f) or [])
+    except Exception as err:
+        debug("player scan failed: %r" % (err,), HUE_WARN)
+        return []
+    return [mob for mob in found if is_other_player(mob)]
+
+
+def claimed_by_another(mob, players):
+    """Is a player standing close enough to this creature to be taming it?"""
+    if not AVOID_OTHER_TAMERS or not players:
+        return False
+    for person in players:
+        if mobile_distance(mob, person) <= AVOID_PLAYER_TILES:
+            return True
+    return False
+
+
+def scan_candidates(range_tiles):
+    """Deed-backed species within `range_tiles`, nearest first, filtered."""
     if not _body_owners:
         return []
 
     f = Mobiles.Filter()
     f.Enabled = True
-    f.RangeMax = SCAN_RANGE
+    f.RangeMax = range_tiles
     f.CheckIgnoreObject = True
     for body in _body_owners:
         f.Bodies.Add(body)
@@ -2191,38 +3278,219 @@ def find_candidates():
     if not found:
         return []
 
-    nearest = list(found)
+    nearest = [m for m in found if not never_attempted(m.Serial)]
+
+    # Under the world, under a floor, or a storey up. Dropped before anything
+    # walks at it - this is the one that had the script pinned on a spot
+    # trying to reach an animal below the map.
+    grounded = []
+    buried = 0
+    housed = 0
+    for mob in nearest:
+        if below_the_map(mob):
+            buried += 1
+            Misc.IgnoreObject(mob.Serial)
+            continue
+        # Inside a house, under its floor, or on its steps. Same reasoning as
+        # above and the same treatment: never walked at in the first place.
+        if on_a_house(mob):
+            housed += 1
+            Misc.IgnoreObject(mob.Serial)
+            continue
+        grounded.append(mob)
+    if buried:
+        debug("Skipping %d creature(s) under the map - below the land at "
+              "their own tile." % buried)
+    if housed:
+        debug("Skipping %d creature(s) standing on a house." % housed)
+    nearest = grounded
+
+    # Anything a player is standing over is theirs. NOT written off - they
+    # will move on, and the creature is fair game again the moment they do -
+    # so this is a filter on every scan rather than a memory.
+    players = nearby_players(range_tiles)
+    if players:
+        kept = []
+        taken = 0
+        for mob in nearest:
+            if claimed_by_another(mob, players):
+                taken += 1
+                continue
+            kept.append(mob)
+        if taken:
+            debug("Leaving %d creature(s) alone - a player is standing with "
+                  "them." % taken)
+        nearest = kept
+
     nearest.sort(key=lambda m: Player.DistanceTo(m))
     return nearest
+
+
+def find_candidates():
+    """Deed-backed species to hunt, nearest first.
+
+    SCAN_RANGE first, and only if that finds nothing does it reach out to
+    FAR_SCAN_RANGE. Close work is therefore unchanged - a creature at the
+    edge of the screen can never pull the script away from one at its feet -
+    and the reach only costs a second filter call when the script would
+    otherwise be standing still with nothing to do.
+    """
+    near = scan_candidates(SCAN_RANGE)
+    if near or not FAR_SCAN_ENABLED or FAR_SCAN_RANGE <= SCAN_RANGE:
+        return near
+
+    far = scan_candidates(FAR_SCAN_RANGE)
+    if far:
+        debug("Nothing within %d tiles; %d further out, nearest %s at %d."
+              % (SCAN_RANGE, len(far), mob_name(far[0]) or "?",
+                 Player.DistanceTo(far[0])))
+    return far
 
 
 # =============================================================================
 # MOVEMENT
 # =============================================================================
 
-def approach(serial, goal=None, accept=None):
+def tile_distance(x, y):
+    """Tiles from here to a coordinate - Chebyshev, as the server measures.
+
+    Player.DistanceTo takes a mobile, and the whole point here is a place
+    where a mobile is NOT any more.
+    """
+    try:
+        return max(abs(int(Player.Position.X) - int(x)),
+                   abs(int(Player.Position.Y) - int(y)))
+    except Exception:
+        return 9999
+
+
+# THE FEET.
+#
+# One anchor and one clock, kept at module level so the answer can be read
+# after the walk that earned it has already returned - approach() says only
+# True or False, and "it never went anywhere" has to be told apart from the
+# ordinary failures to be worth a different verdict.
+_feet = {"at": None, "since": 0.0}
+
+
+def here():
+    """Where the character is standing, or None if it cannot be read."""
+    try:
+        return (int(Player.Position.X), int(Player.Position.Y))
+    except Exception:
+        return None
+
+
+def reset_feet():
+    """Start the clock again.
+
+    MUST be called wherever standing still is the JOB rather than a failure -
+    the top of a taming attempt, the top of a lap of a fight - or the watch
+    below accuses a character who is doing exactly what it was told to.
+    """
+    _feet["at"] = here()
+    _feet["since"] = time.time()
+
+
+def feet_moved():
+    """Have we covered real ground since the anchor? Moves it if so."""
+    spot = here()
+    if spot is None:
+        return True              # cannot read the position - never accuse it
+    if _feet["at"] is None:
+        _feet["at"] = spot
+        _feet["since"] = time.time()
+        return True
+    ox, oy = _feet["at"]
+    if max(abs(spot[0] - ox), abs(spot[1] - oy)) >= STILL_MOVED_TILES:
+        _feet["at"] = spot
+        _feet["since"] = time.time()
+        return True
+    return False
+
+
+def feet_stuck():
+    """True once STILL_GIVE_UP_MS has gone by without the character going
+    anywhere. Sticky while they stand there, so the walk can answer False and
+    the caller can still find out WHY afterwards."""
+    if not STILL_GIVE_UP_MS:
+        return False
+    if feet_moved():
+        return False
+    return (time.time() - _feet["since"]) * 1000.0 >= STILL_GIVE_UP_MS
+
+
+def walk_to_last_seen(serial, spot, tries, deadline):
+    """One leg towards where a creature was last seen. True to keep trying.
+
+    False means stop: switched off, nowhere to go, out of legs, out of time,
+    or we are standing where it was and it is plainly not there.
+    """
+    if not LOST_WALK_ENABLED or not spot:
+        return False
+    if tries >= LOST_WALK_TRIES or time.time() >= deadline:
+        return False
+    # Before the walk, not after. This path `continue`s straight back to the
+    # top of approach()'s loop without reaching its poll, so without this the
+    # word goes unheard for up to LOST_WALK_TRIES legs of pathfinding.
+    if poll_ignore():
+        return False
+    if tile_distance(spot[0], spot[1]) <= LOST_WALK_CLOSE:
+        # Standing where it was. It has moved on, not blinked.
+        return False
+    before = (Player.Position.X, Player.Position.Y)
+    debug("Lost sight of 0x%X - going to where it was, %d,%d."
+          % (serial, spot[0], spot[1]))
+    pathfind_to(*clear_walk_tile(spot[0], spot[1]))
+    Misc.Pause(MOVE_PAUSE)
+    # No movement means no path to it, and another leg would do the same.
+    return (Player.Position.X, Player.Position.Y) != before
+
+
+def approach(serial, goal=None, accept=None, deadline=None):
     """Walk to within `goal` tiles of a mobile.
 
     `accept` is the fallback distance: if we get that close but cannot improve
     on it (a tree between us, a doorway, the creature circling), settle there
     rather than burning the whole timeout trying to touch it. Defaults to `goal`,
     i.e. no compromise.
+
+    `deadline` is an absolute time this walk may not run past, whatever
+    APPROACH_TIMEOUT says. The first-attempt watchdog passes its own, because
+    a walk that owns the clock for 30 seconds is exactly how a creature went
+    that long without being cast at.
     """
     if goal is None:
         goal = STAY_DIST
     if accept is None:
         accept = goal
 
-    deadline = time.time() + APPROACH_TIMEOUT / 1000.0
+    limit = time.time() + APPROACH_TIMEOUT / 1000.0
+    deadline = limit if deadline is None else min(limit, deadline)
     last_pos = None
     stuck = 0
     best = None
     stalled = 0
+    last_seen = None
+    lost = 0
+    trodden = set()
+    revisits = 0
 
     while time.time() < deadline:
         mob = Mobiles.FindBySerial(serial)
         if mob is None:
-            return False
+            # Gone from the list. At the edge of what the client knows that
+            # happens for a step or two, which is exactly where the far scan
+            # finds things - so go to where it was before writing it off.
+            if not walk_to_last_seen(serial, last_seen, lost, deadline):
+                return False
+            lost += 1
+            continue
+
+        try:
+            last_seen = (int(mob.Position.X), int(mob.Position.Y))
+        except Exception:
+            pass
 
         gap = Player.DistanceTo(mob)
         if gap <= goal:
@@ -2238,13 +3506,39 @@ def approach(serial, goal=None, accept=None):
             if stalled >= STALL_STEPS:
                 return False
 
-        if gap > PATHFIND_MIN_DIST:
-            tx, ty = approach_tile(mob)
+        # BEFORE the leg as well as after it. PathFinding.Go walks a whole
+        # route before it returns, so a word said just as a leg started used
+        # to wait out the entire leg before anything noticed.
+        if poll_ignore():
+            return False
+
+        if gap > PATHFIND_MIN_DIST and pathfinder_usable():
+            tx, ty = clear_walk_tile(*approach_tile(mob))
             pathfind_to(tx, ty)
         else:
+            # Single steps - slower over open ground, but they return, which
+            # is what lets the polls below and the clock run at all.
             step_toward(mob)
 
+        # Heard mid-walk. The walk is where the time goes on a creature in
+        # a house, so waiting until it finishes would make either word feel
+        # like it did nothing for up to APPROACH_TIMEOUT.
+        if poll_ignore() or poll_skip():
+            return False
+
         pos = (Player.Position.X, Player.Position.Y)
+
+        # THE FEET, not the step count. The guards below assume the steps
+        # keep coming AND that a changed tile is progress; this one asks the
+        # coordinates whether the character has actually gone anywhere, which
+        # is the question pacing a corner answers "no" to.
+        if feet_stuck():
+            log("Not moved in %gs trying to reach 0x%X - leaving it for the "
+                "next animal." % (STILL_GIVE_UP_MS / 1000.0, serial), HUE_WARN)
+            watch("not moved in %gs walking at it"
+                  % (STILL_GIVE_UP_MS / 1000.0), mob)
+            return False
+
         if pos == last_pos:
             stuck += 1
             if stuck >= STUCK_LIMIT:
@@ -2252,6 +3546,25 @@ def approach(serial, goal=None, accept=None):
         else:
             stuck = 0
             last_pos = pos
+            # Moved - but onto ground already walked this trip? Only counted
+            # while the gap is not improving: retreading tiles on the way to
+            # something you ARE reaching is just how walking works.
+            #
+            # `stalled` is the no-improvement signal and is already reset to
+            # 0 above on any step that beat the best gap. Testing "gap worse
+            # than best" instead would never fire, because pacing a corner
+            # holds the distance EQUAL rather than making it worse.
+            if OSCILLATE_ENABLED and stalled > 0:
+                if pos in trodden:
+                    revisits += 1
+                    if revisits >= OSCILLATE_LIMIT:
+                        debug("Pacing the same ground and no closer to "
+                              "0x%X - giving up on it." % serial, HUE_WARN)
+                        return gap <= accept
+                else:
+                    trodden.add(pos)
+            elif OSCILLATE_ENABLED:
+                trodden.add(pos)
 
         Misc.Pause(MOVE_PAUSE)
 
@@ -2265,6 +3578,42 @@ def approach(serial, goal=None, accept=None):
 # serial -> distance at the previous check. How "is it getting closer?" is
 # answered without the protocol telling us anything.
 _threat_distance = {}
+
+
+# Creatures there is no line to from this spot, with the label they were
+# fought under. SPOT-SCOPED, not run-scoped: a rock does not move, so there
+# is no point asking again while we stand here, but the next rune is a
+# different piece of ground and a fresh question. work_spot clears it.
+#
+# This is kept APART from Razor's ignore list on purpose. one_lap calls
+# Misc.ClearIgnore() every lap - deliberately, because what was out-fought
+# last lap may not be this one - and that would hand the creature straight
+# back to the scan, which is the loop this exists to break.
+#
+# The trade: a creature that wanders out from behind the rock is not shot at
+# again until we move on. It also cannot reach us from there - if it could
+# see us to hit us, we could see it to cast - and too_hurt() still covers the
+# case where something manages it anyway.
+_unsightable = {}
+
+
+def forget_unsightable():
+    """A new spot is a new question. Only work_spot calls this."""
+    _unsightable.clear()
+
+
+def remember_unsightable(serial, label):
+    try:
+        _unsightable[int(serial)] = label
+    except Exception:
+        pass
+
+
+def is_unsightable(serial):
+    try:
+        return int(serial) in _unsightable
+    except Exception:
+        return False
 
 
 def forget_threats():
@@ -2298,6 +3647,8 @@ def threat_candidates(exclude_serial=None):
             continue
         if exclude_serial is not None and serial == int(exclude_serial):
             continue                       # the creature being tamed
+        if is_unsightable(serial):
+            continue                       # no line to it from this spot
         try:
             if int(mob.Notoriety) not in THREAT_NOTORIETY:
                 continue
@@ -2414,6 +3765,309 @@ def is_never_threat(name):
         if word and word in low:
             return True
     return False
+
+
+# A SPOKEN COMMAND, as its own little listener.
+#
+# Each has its OWN cursor, which is what lets several of them read the same
+# journal without stealing lines from one another - and without touching the
+# taming-reply reader, which keeps a mark of its own.
+#
+#   mark  - timestamp read up to
+#   said  - heard, and nothing has acted on it yet
+#   told  - the acknowledgement has already been printed for that one
+def new_command(name, phrases, self_only):
+    return {"name": name, "phrases": phrases, "self_only": self_only,
+            "mark": 0.0, "said": False, "told": False}
+
+
+# Kept as one-element lists for the ignore pair so the existing readers of
+# _ignore_mark / _ignore_said go on working unchanged.
+_ignore_mark = [0.0]
+_ignore_said = [False]
+
+CHAT_LINE = re.compile(
+    r"^\s*(?:System\s*:\s*)?"
+    r"(?:[<\[](?P<channel>[^>\]]+)[>\]]\s*)?"
+    r"(?:(?P<caller>[^:]{1,40})\s*:\s*)?"
+    r"(?P<said>.*)$")
+
+
+def said_by_me(entry, said):
+    """Did the character running THIS copy say it?
+
+    The journal entry's Serial is the speaker's mobile, which is the only
+    reliable answer: names are not unique, and global chat arrives with
+    "System" in the Name field and the real speaker buried in the text.
+    """
+    try:
+        if int(getattr(entry, "Serial", 0) or 0) == int(Player.Serial):
+            return True
+    except Exception:
+        pass
+    spoke = str(getattr(entry, "Name", "") or "").strip()
+    found = CHAT_LINE.match(str(getattr(entry, "Text", "") or ""))
+    caller = ((found.group("caller") if found else None) or "").strip()
+
+    # NOBODY IS NAMED ON THIS LINE AT ALL - no serial we recognise, no Name,
+    # no "someone:" in the text. Dropping it means the command silently never
+    # works on a client that reports speech that way, which is worse than the
+    # risk of acting on it: the phrase has to be the WHOLE line, so a
+    # passer-by has to say exactly "ignore" and nothing else to misfire.
+    #
+    # TESTED BEFORE our own name is read, not after. Behind that read it was
+    # unreachable whenever Player.Name could not be got at - which is exactly
+    # the sort of client quirk this fallback exists for.
+    if not spoke and not caller:
+        return True
+
+    me = ""
+    try:
+        if isinstance(Player.Name, str):
+            me = Player.Name.strip().lower()
+    except Exception:
+        me = ""
+    if not me:
+        return False
+    if spoke.lower() == me:
+        return True
+    return bool(caller) and me in caller.lower()
+
+
+def is_ignore_line(entry):
+    """Is this whole line the word "ignore", from whoever may say it?"""
+    raw = str(getattr(entry, "Text", "") or "")
+    found = CHAT_LINE.match(raw)
+    said = (found.group("said") if found else raw) or raw
+    spoken = said.strip().strip(".,!?;:'\"").lower()
+    wanted = [p.strip().lower() for p in IGNORE_PHRASES if p.strip()]
+    if spoken not in wanted:
+        # Only worth a word when the line plainly MEANT to be the command -
+        # otherwise this would narrate the whole journal.
+        if IGNORE_EXPLAIN and any(w in raw.lower() for w in wanted):
+            log("Heard %r but the command has to be the whole line, nothing "
+                "else. Read as %r." % (raw, spoken), HUE_WARN)
+        return False
+    if IGNORE_SELF_ONLY and not said_by_me(entry, said):
+        if IGNORE_EXPLAIN:
+            log("Heard %r but could not tell it was this character saying it "
+                "(speaker serial %r, name %r). Set IGNORE_SELF_ONLY = False "
+                "if that keeps happening."
+                % (raw, getattr(entry, "Serial", None),
+                   getattr(entry, "Name", None)), HUE_WARN)
+        return False
+    return True
+
+
+def prime_ignore_listener():
+    """Start the cursor at NOW, so a word said before the run is not a command."""
+    _ignore_mark[0] = journal_mark()
+    _ignore_said[0] = False
+    _ignore_told[0] = False
+
+
+# Whether the acknowledgement has already been said for the word currently
+# pending, so a poll in a tight loop does not repeat it.
+_ignore_told = [False]
+
+
+def poll_ignore():
+    """Look for "ignore" and remember it. Safe to call from anywhere.
+
+    MUST be called before any Journal.Clear(), because that wipes the buffer
+    outright and a word said in the window before it would simply be gone.
+    The flag is sticky so the caller that can act on it does not have to be
+    the one that happened to hear it.
+    """
+    if not IGNORE_ENABLED:
+        return False
+    try:
+        entries = list(Journal.GetJournalEntry(_ignore_mark[0]) or [])
+    except Exception:
+        return _ignore_said[0]
+    for entry in entries:
+        stamp = getattr(entry, "Timestamp", 0.0) or 0.0
+        if stamp <= _ignore_mark[0]:
+            continue
+        if stamp > _ignore_mark[0]:
+            _ignore_mark[0] = stamp
+        if is_ignore_line(entry):
+            _ignore_said[0] = True
+
+    # SAID THE MOMENT IT IS HEARD, not when it is finally acted on. Acting on
+    # it waits for the current walk leg to finish, and in that gap the only
+    # evidence it registered at all was the script carrying on - which reads
+    # exactly like the word being ignored.
+    if _ignore_said[0] and not _ignore_told[0]:
+        _ignore_told[0] = True
+        log("IGNORE heard - dropping this one as soon as the current step "
+            "finishes.", HUE_GOOD)
+        try:
+            Player.HeadMessage(HUE_GOOD, "Ignoring...")
+        except Exception:
+            pass
+    return _ignore_said[0]
+
+
+_skip = new_command("SKIP", SKIP_PHRASES, SKIP_SELF_ONLY)
+
+
+def is_command_line(entry, command):
+    """Is this whole line one of `command`'s phrases, from someone allowed?
+
+    Whole-line matching, the same rule "ignore" uses: these are ordinary
+    words and a substring test would fire on somebody saying "skip it" in
+    chat halfway through a tame.
+    """
+    raw = str(getattr(entry, "Text", "") or "")
+    found = CHAT_LINE.match(raw)
+    said = (found.group("said") if found else raw) or raw
+    spoken = said.strip().strip(".,!?;:'\"").lower()
+    wanted = [p.strip().lower() for p in command["phrases"] if p.strip()]
+    if spoken not in wanted:
+        if IGNORE_EXPLAIN and any(w in raw.lower() for w in wanted):
+            log("Heard %r but %s has to be the whole line, nothing else. "
+                "Read as %r." % (raw, command["name"], spoken), HUE_WARN)
+        return False
+    if command["self_only"] and not said_by_me(entry, said):
+        if IGNORE_EXPLAIN:
+            log("Heard %r but could not tell it was this character saying it "
+                "(speaker serial %r, name %r)."
+                % (raw, getattr(entry, "Serial", None),
+                   getattr(entry, "Name", None)), HUE_WARN)
+        return False
+    return True
+
+
+def prime_command(command):
+    """Start the cursor at NOW - a word said before the run is not an order."""
+    command["mark"] = journal_mark()
+    command["said"] = False
+    command["told"] = False
+
+
+def poll_command(command, enabled, note):
+    """Look for the word and remember it. Safe to call from anywhere."""
+    if not enabled:
+        return False
+    try:
+        entries = list(Journal.GetJournalEntry(command["mark"]) or [])
+    except Exception:
+        return command["said"]
+    for entry in entries:
+        stamp = getattr(entry, "Timestamp", 0.0) or 0.0
+        if stamp <= command["mark"]:
+            continue
+        command["mark"] = stamp
+        if is_command_line(entry, command):
+            command["said"] = True
+    if command["said"] and not command["told"]:
+        command["told"] = True
+        log(note, HUE_GOOD)
+        try:
+            Player.HeadMessage(HUE_GOOD, command["name"].title() + "...")
+        except Exception:
+            pass
+    return command["said"]
+
+
+def take_command(command, enabled, note):
+    """Consume the flag. True once per time the word was said."""
+    if not poll_command(command, enabled, note):
+        return False
+    command["said"] = False
+    command["told"] = False
+    return True
+
+
+def poll_skip():
+    return poll_command(_skip, SKIP_ENABLED,
+                        "SKIP heard - leaving this rune as soon as the "
+                        "current step finishes.")
+
+
+def take_skip():
+    return take_command(_skip, SKIP_ENABLED,
+                        "SKIP heard - leaving this rune as soon as the "
+                        "current step finishes.")
+
+
+def prime_skip_listener():
+    prime_command(_skip)
+
+
+def take_ignore():
+    """Consume the flag. True once per time "ignore" was said."""
+    if not poll_ignore():
+        return False
+    _ignore_said[0] = False
+    _ignore_told[0] = False
+    return True
+
+
+def hear_commands():
+    """Listen for every spoken word. True if one is waiting to be acted on.
+
+    NON-CONSUMING on purpose. The words are read BETWEEN calls, so any loop
+    that does not call this is a window in which neither word exists - a
+    fight, a deed, a recall, a long pause - and that window is where they
+    kept going missing.
+
+    Hearing and acting are deliberately different jobs. A deep loop hears
+    the word, stops what it is doing and hands back; the one place that
+    knows what "the current creature" and "this rune" mean is the one that
+    consumes it. Letting a fight consume "ignore" would spend it on the
+    monster and leave the animal you meant still being walked at.
+    """
+    heard = False
+    if poll_ignore():
+        heard = True
+    if poll_skip():
+        heard = True
+    return heard
+
+
+def listening_pause(milliseconds):
+    """Misc.Pause that hears the words, and stops waiting once one is said.
+
+    True if a word is waiting. A long sleep used to swallow both of them
+    whole - which, from outside, is indistinguishable from the script
+    ignoring you.
+    """
+    if milliseconds <= 0:
+        return hear_commands()
+    end = time.time() + milliseconds / 1000.0
+    while True:
+        left = (end - time.time()) * 1000.0
+        if left <= 0:
+            return hear_commands()
+        Misc.Pause(int(max(1, min(POLL_MS, left))))
+        if hear_commands():
+            return True
+
+
+def clear_journal():
+    """Journal.Clear(), with both words taken out of the buffer first.
+
+    THIS IS THE ONE NO WATCHDOG CAN COVER. Journal.Clear() does not move a
+    cursor past the lines, it DELETES them. A word spoken in the window
+    between the last poll and the clear is not merely heard late - as far as
+    this script is concerned it was never said, and no amount of polling
+    afterwards finds it. Every other way of missing a word is a delay; this
+    one is silence, for ever, and it is exactly the shape of the complaint
+    "I said skip and nothing happened at all".
+
+    There were four clears in this file. One drained "ignore" and not
+    "skip"; the other three drained nothing. A tame clears the journal once
+    per attempt and a fight clears it again afterwards, so the windows came
+    round every few seconds for as long as a creature was being worked -
+    which is precisely when the word gets said.
+
+    Every Journal.Clear() now goes through here, and the suite fails if a
+    bare one is ever added back.
+    """
+    hear_commands()
+    Journal.Clear()
 
 
 def journal_mark():
@@ -2538,6 +4192,99 @@ def threat_is_dead(mob):
     return hits <= 0
 
 
+# When Wildfire last went out, for the cooldown.
+_wildfire_at = [0.0]
+
+
+def wildfire_ready():
+    """Can a Wildfire go out right now? Cooldown, mana and config."""
+    if not WILDFIRE_ENABLED or WILDFIRE_SCHOOL not in AVAILABLE_SCHOOLS:
+        return False
+    if WILDFIRE_COOLDOWN_MS and _wildfire_at[0]:
+        if (time.time() - _wildfire_at[0]) * 1000.0 < WILDFIRE_COOLDOWN_MS:
+            return False
+    try:
+        if int(Player.Mana) < WILDFIRE_MANA:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def attacking_crowd(exclude_serial=None):
+    """Everything that looks like it is on you, nearest first, deduped.
+
+    Both of defend()'s triggers feed this - something closing on you, and
+    anything on the kill list standing in DEFEND_RANGE. A creature can answer
+    to both, which is why it is deduped by serial rather than concatenated:
+    counting one attacker twice would call a single wolf a crowd.
+    """
+    crowd = {}
+    for mob, _previous, _now in closing_threats(exclude_serial):
+        if not worth_defending_against(mob):
+            continue
+        try:
+            crowd[int(mob.Serial)] = mob
+        except Exception:
+            continue
+    for mob, _label, _hits in hostiles_near(DEFEND_RANGE, exclude_serial):
+        try:
+            crowd[int(mob.Serial)] = mob
+        except Exception:
+            continue
+    out = list(crowd.values())
+    out.sort(key=lambda mob: Player.DistanceTo(mob))
+    return out
+
+
+def wildfire_the_crowd(crowd, quarry_serial=None):
+    """One Wildfire at the nearest attacker. True if it went out.
+
+    Aimed at the NEAREST rather than the biggest: it is a field, so what
+    matters is where it lands, and the nearest is the one standing closest to
+    the rest of them and to you.
+    """
+    if len(crowd) < max(2, WILDFIRE_MIN_ENEMIES) or not wildfire_ready():
+        return False
+
+    nearest = crowd[0]
+    try:
+        serial = int(nearest.Serial)
+    except Exception:
+        return False
+
+    if WILDFIRE_SPARE_QUARRY and quarry_serial is not None:
+        quarry = Mobiles.FindBySerial(quarry_serial)
+        if quarry is not None and Player.DistanceTo(quarry) <= WILDFIRE_BLAST_TILES:
+            log("%d attacker(s), but the quarry is inside the blast and "
+                "WILDFIRE_SPARE_QUARRY is on - fighting them one at a time."
+                % len(crowd), HUE_WARN)
+            return False
+
+    label = mob_name(nearest) or "0x%X" % serial
+    log("%d attackers - WILDFIRE on %s (it will burn anything else standing "
+        "there, your quarry included)." % (len(crowd), label), HUE_WARN)
+
+    result = cast_at(serial, WILDFIRE_SPELL, WILDFIRE_SCHOOL)
+    if result == "cast":
+        _wildfire_at[0] = time.time()
+        return True
+
+    # Not fatal, ever. Whatever stopped it, the ordinary fight is still there
+    # and is what the caller does next.
+    if result in ("reagents", "mana"):
+        log("Wildfire would not cast (%s) - spellweaving needs an arcane "
+            "focus in your pack. Fighting them one at a time." % result,
+            HUE_WARN)
+    else:
+        log("Wildfire did not go out (%s) - fighting them one at a time."
+            % result, HUE_WARN)
+    # Held off for the cooldown either way, so a missing focus does not mean
+    # a failed cast attempt before every single fight.
+    _wildfire_at[0] = time.time()
+    return False
+
+
 def defend(exclude_serial=None):
     """Fight off a threat while taming. True if it fought.
 
@@ -2550,6 +4297,13 @@ def defend(exclude_serial=None):
     """
     if not THREAT_ATTACK:
         return False
+
+    # A crowd is answered with a field before anything is fought one at a
+    # time. It does not replace the fight: whatever survives is still killed
+    # below, and a Wildfire that will not cast changes nothing.
+    crowd = attacking_crowd(exclude_serial)
+    if len(crowd) >= max(2, WILDFIRE_MIN_ENEMIES):
+        wildfire_the_crowd(crowd, exclude_serial)
 
     target = None
     coming = closing_threats(exclude_serial)
@@ -2727,7 +4481,7 @@ def peacemake(serial, label):
     if mob is None:
         return "lost"
 
-    Journal.Clear()
+    clear_journal()
     clear_cursor()
     Player.UseSkill("Peacemaking")
 
@@ -2757,7 +4511,8 @@ def peacemake(serial, label):
 
     deadline = time.time() + (PEACE_RESULT_MS / 1000.0)
     while time.time() < deadline:
-        Misc.Pause(200)
+        if listening_pause(200):
+            return "skipped"
         if Journal.Search(PEACE_SUCCESS):
             return "calmed"
         if Journal.Search(PEACE_ALREADY):
@@ -2787,6 +4542,10 @@ def calm_before_taming(serial, label):
         return False
 
     for attempt in range(1, max(1, PEACE_ATTEMPTS) + 1):
+        # Calming is a courtesy, not the job. Told to move on, drop it -
+        # the caller treats a failed calm as ordinary and tames anyway.
+        if hear_commands():
+            return False
         result = peacemake(serial, label)
 
         if result == "calmed":
@@ -2805,7 +4564,7 @@ def calm_before_taming(serial, label):
             return False
 
         if attempt < PEACE_ATTEMPTS:
-            Misc.Pause(PEACE_RETRY_MS)
+            listening_pause(PEACE_RETRY_MS)
 
     log("  Could not calm %s - taming it anyway." % label, HUE_WARN)
     return False
@@ -2826,6 +4585,13 @@ def watch_attempt(serial):
     next_threat_check = 0.0
 
     while time.time() < deadline:
+        # Heard mid-tame. Standing there watching a 15-second attempt was
+        # the longest window of all, and the word simply vanished into it.
+        # Answered with "timeout", the neutral word: tame()'s own loop top
+        # is what consumes it and decides what it meant.
+        if hear_commands():
+            return "timeout"
+
         # While standing still taming is exactly when something gets to walk
         # up on you unnoticed. The creature being tamed is excluded by serial:
         # it is grey and adjacent, so it would otherwise look like the threat.
@@ -2843,7 +4609,7 @@ def watch_attempt(serial):
                 if journal_hit(MSG_SUCCESS):
                     return "success"
                 deadline = time.time() + TAME_ATTEMPT_TIMEOUT / 1000.0
-                Journal.Clear()
+                clear_journal()
 
         if too_hurt():
             return "flee"
@@ -2880,34 +4646,121 @@ def watch_attempt(serial):
     return "timeout"
 
 
-def tame(serial, label):
+def tame(serial, label, tried=None):
     """Work one creature until tamed or ruled out.
 
-    Returns "success", "skip", "lost", "unreachable", "exhausted",
+    Returns "success", "skip", "lost", "unreachable", "stuck", "exhausted",
     "abort" or "flee" (your health is low - leave).
+
+    "stuck" is its own word on purpose: it means the character stood still
+    the whole time it was trying to get there, which is a different thing
+    from a walk that ran out of steps, and is always written off.
+
+    `tried` is a one-element list the caller passes in to learn whether a cast
+    was ever ISSUED, which is a different question from how this ended. A
+    creature in a house ends "noattempt" or "unreachable" with nothing ever
+    cast at it, and that is the one the caller writes off for the whole run.
     """
     attempts = 0
     blocked = 0
     started = time.time()
 
+    def out_of_time():
+        """Has this creature had its 30 seconds without a tame going at it?
+
+        Read in three places - the top of the loop, before the calming and as
+        the cap on the first walk - because those are the three things that
+        can each hold the clock on their own.
+        """
+        if not TAME_FIRST_ATTEMPT_MS or (tried is not None and tried[0]):
+            return False
+        return (time.time() - started) * 1000.0 >= TAME_FIRST_ATTEMPT_MS
+
+    def first_attempt_deadline():
+        """When the walk has to be back, or None once a tame has been cast."""
+        if not TAME_FIRST_ATTEMPT_MS or (tried is not None and tried[0]):
+            return None
+        return started + TAME_FIRST_ATTEMPT_MS / 1000.0
+
     calmed_at = [0.0]
+    blind = [0]           # no-line answers in a row from close up
     forget_threats()      # distances from the last creature mean nothing here
+    reset_pathfinder()    # a new creature gets the pathfinder back
 
     while attempts < MAX_TAME_ATTEMPTS:
+        # The clock covers this lap's walk and nothing else. Standing still
+        # to actually tame something is the job, not a fault, and the reset
+        # here is what keeps the two apart.
+        reset_feet()
         if (time.time() - started) * 1000.0 >= TAME_CREATURE_MAX_MS:
             log("%s: %d minute(s) on one creature - leaving it."
                 % (label, TAME_CREATURE_MAX_MS / 60000), HUE_WARN)
             return "exhausted"
+        if take_ignore():
+            log("IGNORE heard - writing %s off for this run." % label,
+                HUE_GOOD)
+            return "ignored"
+        # The rune is being left, so this creature is not worth another
+        # attempt - but it is not written off, because the rune may be
+        # worked again next lap and the animal is blameless.
+        if poll_skip():
+            return "skip"
+
+        if out_of_time():
+            log("%s: %gs and not one tame cast at it - leaving it for the "
+                "next animal." % (label, TAME_FIRST_ATTEMPT_MS / 1000.0),
+                HUE_WARN)
+            return "noattempt"
+
         mob = Mobiles.FindBySerial(serial)
         if mob is None:
             return "lost"
+
+        # Checked here too, not only in the scan: a creature can drop through
+        # the floor after it was picked, and no number of attempts will ever
+        # reach it.
+        if below_the_map(mob):
+            log("%s is at Z %s with the land at %s - under the map, not "
+                "reachable. Leaving it."
+                % (label, z_of(mob),
+                   land_z(mob.Position.X, mob.Position.Y)), HUE_WARN)
+            watch("unreachable - under the map - %s" % label, mob)
+            return "unreachable"
+
+        # And again for houses: one can walk indoors after it was picked,
+        # and from that moment no number of attempts will reach it.
+        if on_a_house(mob):
+            log("%s is on house ground at %s,%s - not reachable from out "
+                "here. Leaving it."
+                % (label, mob.Position.X, mob.Position.Y), HUE_WARN)
+            watch("unreachable - on a house - %s" % label, mob)
+            return "unreachable"
+
+        # THE GENERAL CASE: it is right there and still cannot be seen.
+        # Asked only from close up - see TAME_SIGHT_RANGE - and only a
+        # straight False counts, because can_see answers None on a build
+        # that cannot run the check at all and that must refuse nothing.
+        gap_now = Player.DistanceTo(mob)
+        if TAME_SIGHT_ENABLED and gap_now <= TAME_SIGHT_RANGE:
+            if can_see(serial) is False:
+                blind[0] += 1
+                if blind[0] >= TAME_SIGHT_TRIES:
+                    log("%s is %d tile(s) away and the client still cannot "
+                        "see it - something solid is in the way. Leaving it."
+                        % (label, gap_now), HUE_WARN)
+                    watch("unreachable - nothing can see it - %s" % label, mob)
+                    return "unreachable"
+                debug("%s is close but out of sight (%d/%d)."
+                      % (label, blind[0], TAME_SIGHT_TRIES), HUE_WARN)
+            else:
+                blind[0] = 0
 
         # Calm it before the first attempt, and again once the calm has had
         # time to wear off - ServUO gives 10-120 seconds depending on how hard
         # the creature is, so a long tame outlives it.
         stale = (PEACE_REFRESH_MS > 0 and calmed_at[0] > 0 and
                  (time.time() - calmed_at[0]) * 1000 >= PEACE_REFRESH_MS)
-        if calmed_at[0] == 0.0 or stale:
+        if (calmed_at[0] == 0.0 or stale) and not out_of_time():
             if calm_before_taming(serial, label):
                 calmed_at[0] = time.time()
             else:
@@ -2918,17 +4771,53 @@ def tame(serial, label):
         if Player.DistanceTo(mob) > STAY_DIST:
             # Aim for adjacent, settle for TAME_START_DIST if terrain will not
             # let us touch it - the server allows 3 to start an attempt.
-            approach(serial, STAY_DIST, TAME_START_DIST)
+            #
+            # THE WALK'S OWN VERDICT IS READ, not just the distance it left us
+            # at. approach() answers False when it genuinely failed - the
+            # timeout ran out, or STALL_STEPS passed with no ground gained -
+            # and that is the earliest moment anything knows this creature is
+            # not going to be reached.
+            walked = approach(serial, STAY_DIST, TAME_START_DIST,
+                              first_attempt_deadline())
             mob = Mobiles.FindBySerial(serial)
             if mob is None:
                 return "lost"
-            if Player.DistanceTo(mob) > TAME_START_DIST:
+            if take_ignore():
+                log("IGNORE heard - writing %s off for this run." % label,
+                    HUE_GOOD)
+                return "ignored"
+            if out_of_time():
+                log("%s: %gs walking and still nothing cast at it - leaving "
+                    "it for the next animal."
+                    % (label, TAME_FIRST_ATTEMPT_MS / 1000.0), HUE_WARN)
+                return "noattempt"
+            if feet_stuck():
+                log("%s: not moved a step in %gs trying to get to it - "
+                    "writing it off and going to the next animal."
+                    % (label, STILL_GIVE_UP_MS / 1000.0), HUE_WARN)
+                watch("stuck - %s" % label, mob)
+                return "stuck"
+            if not walked or Player.DistanceTo(mob) > TAME_START_DIST:
+                # SAID OUT LOUD. This was the silent one: the walk came
+                # back short and the only thing that ever reached the
+                # journal was the caller's "Giving up on X (unreachable)",
+                # which does not say whether the walk refused, ran out of
+                # legs, or simply left us a tile too far.
+                watch("unreachable - the walk %s and left us %d tiles off "
+                      "(need %d) - %s"
+                      % ("gave up" if not walked else "finished",
+                         Player.DistanceTo(mob), TAME_START_DIST, label),
+                      mob)
                 return "unreachable"
 
         attempts += 1
         log("Taming %s (attempt %d/%d)" % (label, attempts, MAX_TAME_ATTEMPTS))
 
-        Journal.Clear()
+        # DRAINED FIRST - see clear_journal(). This runs once per attempt,
+        # so it was the most frequent of the four windows, and it drained
+        # "ignore" only: a "skip" said in the moment before it was deleted
+        # outright and never heard at all.
+        clear_journal()
         clear_cursor()
         Player.UseSkill("Animal Taming")
 
@@ -2940,6 +4829,12 @@ def tame(serial, label):
             continue
 
         Target.TargetExecute(serial)
+        # HERE, not at attempts += 1. A cursor that never arrives is not an
+        # attempt at the creature - the skill was used and nothing went at it -
+        # and counting it as one is what would let the watchdog be satisfied
+        # by a loop that never touches the animal.
+        if tried is not None:
+            tried[0] = True
         result = watch_attempt(serial)
 
         if result == "success":
@@ -2969,6 +4864,8 @@ def tame(serial, label):
             if blocked >= TAME_MAX_BLOCKED:
                 log("%s: no clear path, %d times - it is behind a wall or in "
                     "a house. Leaving it." % (label, blocked), HUE_WARN)
+                watch("unreachable - the server says no clear path - %s"
+                      % label, mob)
                 return "unreachable"
             approach(serial, STAY_DIST, TAME_START_DIST)
         elif result == "reposition":
@@ -2983,6 +4880,8 @@ def tame(serial, label):
                 if blocked >= TAME_MAX_BLOCKED:
                     log("%s: cannot get any closer - leaving it." % label,
                         HUE_WARN)
+                    watch("unreachable - cannot get any closer - %s" % label,
+                          mob)
                     return "unreachable"
         elif result == "timeout":
             log("Attempt timed out, retrying.", HUE_WARN)
@@ -3012,7 +4911,7 @@ def deed_attempt(deed_serial, pet_serial):
         log("A target cursor is stuck open; cannot use the deed cleanly.", HUE_BAD)
         return "nocursor"
 
-    Journal.Clear()
+    clear_journal()
     Items.UseItem(deed_serial)
 
     if not Target.WaitForTarget(DEED_TARGET_TIMEOUT, False):
@@ -3071,6 +4970,10 @@ def add_to_deed(species_name, pet_serial):
           % (deed.Serial, deed.Name or "?", pet_serial))
 
     for attempt in range(1, DEED_RETRIES + 1):
+        # Hear only. A pet that is not in its deed does not recall with you,
+        # so this is the one loop where being told to move on must not stop
+        # the work - it finishes, and the word is spent straight after.
+        hear_commands()
         if pet_is_gone(pet_serial):
             log("%s added to its taming order." % species_name, HUE_GOOD)
             return True
@@ -3082,7 +4985,7 @@ def add_to_deed(species_name, pet_serial):
 
         log("Deed attempt %d/%d did not take (%s)."
             % (attempt, DEED_RETRIES, result), HUE_WARN)
-        Misc.Pause(800)
+        listening_pause(800)
 
         # The deed may have completed and been consumed.
         rescan("mid-deed retry")
@@ -3283,6 +5186,13 @@ def hostiles_near(range_tiles, exclude_serial=None):
             continue
         if exclude_serial is not None and serial == int(exclude_serial):
             continue
+        if is_unsightable(serial):
+            continue                       # no line to it from this spot
+        if on_a_house(mob):
+            # It cannot reach us through the walls either, so there is
+            # nothing to defend against - and walking at it costs the spot.
+            Misc.IgnoreObject(serial)
+            continue
         verdict = hostile_verdict(mob)
         if verdict is not None:
             out.append((mob, verdict[0], verdict[1]))
@@ -3296,6 +5206,8 @@ def hostiles_near(range_tiles, exclude_serial=None):
 
 def is_big(hits):
     """Whether a creature of this many hit points gets the big spell."""
+    if SINGLE_SPELL_ONLY:
+        return False
     if hits is None:
         return bool(SPELL_UNKNOWN_IS_BIG)
     return int(hits) >= SPELL_BIG_HITS
@@ -3400,7 +5312,8 @@ def kite_pause(serial, milliseconds):
     while time.time() < deadline:
         if not enforce_distance(serial):
             return False
-        Misc.Pause(KITE_TICK_MS)
+        if listening_pause(KITE_TICK_MS):
+            return True
     return True
 
 
@@ -3415,6 +5328,8 @@ def wait_for_cursor(serial, timeout_ms):
     while time.time() < deadline:
         if Target.WaitForTarget(KITE_TICK_MS, False):
             return True
+        if hear_commands():
+            return bool(Target.HasTarget())
         enforce_distance(serial)
     return bool(Target.HasTarget())
 
@@ -3427,6 +5342,8 @@ def close_in(serial, timeout_ms=None):
     deadline = time.time() + timeout_ms / 1000.0
     stuck = 0
     while time.time() < deadline:
+        if hear_commands():
+            return False
         mob = Mobiles.FindBySerial(serial)
         if mob is None:
             return False
@@ -3460,6 +5377,10 @@ def wait_for_mana(need, timeout_ms=None, serial=None):
                 return True
         except Exception:
             return True         # cannot read it - do not block on that
+        # Waiting on mana is one of the longest holds there is, and being
+        # told to move on during it has to end the wait, not queue behind it.
+        if hear_commands():
+            return False
         if too_hurt():
             return False
         if not said:
@@ -3492,7 +5413,8 @@ def get_in_range(serial, label):
     deadline = time.time() + KILL_WAIT_FOR_MS / 1000.0
     last = gap
     while time.time() < deadline:
-        Misc.Pause(POLL_MS)
+        if listening_pause(POLL_MS):
+            return False
         mob = Mobiles.FindBySerial(serial)
         if mob is None:
             return False
@@ -3506,6 +5428,138 @@ def get_in_range(serial, label):
     close_in(serial)
     mob = Mobiles.FindBySerial(serial)
     return mob is not None and Player.DistanceTo(mob) <= SPELL_RANGE
+
+
+def can_see(serial):
+    """Does the CLIENT think there is a clear line to this creature?
+
+    True / False, or None when the question cannot be asked at all. This is
+    Razor's own line-of-sight check, run through a one-serial filter - the
+    same check the client uses, which is as close to the server's answer as
+    anything available from a script.
+
+    IT IS NOT THE FINAL WORD; the cast is. When the server has just said
+    "cannot be seen", the server is right and this is only used to order and
+    short-circuit the walk. A None answer means the search falls back to
+    moving and letting the next cast judge.
+    """
+    try:
+        f = Mobiles.Filter()
+        f.Enabled = True
+        f.RangeMax = LOS_PROBE_RANGE       # never leave this unset
+        f.Serials.Add(int(serial))
+        # Razor carries BOTH spellings of this property - "CheckLineOfSite"
+        # is the older typo and on some builds it is the one that is read.
+        # Set whichever are there; if neither is, say so rather than
+        # reporting every creature as visible.
+        asked = False
+        for field in ("CheckLineOfSight", "CheckLineOfSite"):
+            if hasattr(f, field):
+                setattr(f, field, True)
+                asked = True
+        if not asked:
+            return None
+        return bool(Mobiles.ApplyFilter(f))
+    except Exception as err:
+        debug("line-of-sight check failed: %r" % (err,), HUE_WARN)
+        return None
+
+
+def sight_candidates(mob):
+    """Tiles that might have a clear line to it, best first.
+
+    Sideways first, because a shoulder of rock is cleared sideways and a
+    sidestep costs no distance. Then in and out along the line.
+
+    Every tile is checked against the same band the fight holds anyway:
+    never further than SPELL_RANGE (the cast would be refused for range
+    instead) and never inside KITE_MIN, because walking into its reach is the
+    one thing this script will not do to solve a targeting problem.
+    """
+    try:
+        px, py = int(Player.Position.X), int(Player.Position.Y)
+        mx, my = int(mob.Position.X), int(mob.Position.Y)
+    except Exception:
+        return []
+    dx, dy = mx - px, my - py
+    sx = 0 if dx == 0 else (1 if dx > 0 else -1)
+    sy = 0 if dy == 0 else (1 if dy > 0 else -1)
+    if sx == 0 and sy == 0:
+        return []
+
+    out = []
+    seen = set()
+
+    def offer(x, y):
+        if (x, y) in seen or (x, y) == (px, py):
+            return
+        seen.add((x, y))
+        gap = max(abs(mx - x), abs(my - y))
+        if gap > SPELL_RANGE or gap < KITE_MIN:
+            return
+        out.append((x, y))
+
+    # Sideways means perpendicular to the DOMINANT axis, not to the sign
+    # vector. For something seven tiles east and three south the bearing is
+    # mostly east, so the step that swings it most is due north or south;
+    # stepping north-west instead would be 45 degrees off, move a third as
+    # far across the face, and change the distance while it was at it.
+    ox, oy = (0, 1) if abs(dx) >= abs(dy) else (1, 0)
+    for step in LOS_SIDE_STEPS:
+        offer(px + ox * step, py + oy * step)       # one way along the face
+        offer(px - ox * step, py - oy * step)       # and the other
+    for step in LOS_LINE_STEPS:
+        offer(px + sx * step, py + sy * step)       # in, over the rise
+        offer(px - sx * step, py - sy * step)       # out, for a flatter line
+    return out
+
+
+def reposition_for_sight(serial, label):
+    """Walk somewhere with a clear line to it. True if we moved somewhere
+    worth casting from.
+
+    A tile that cannot be walked to is behind the same rock as far as this is
+    concerned, so it costs one pathfinder call and is dropped.
+    """
+    if not LOS_RECOVER:
+        return False
+    mob = Mobiles.FindBySerial(serial)
+    if mob is None:
+        return False
+
+    deadline = time.time() + LOS_MOVE_MS / 1000.0
+    tried = 0
+    for x, y in sight_candidates(mob):
+        # LOS_MOVE_TRIES pathfinder legs, and this loop heard nothing: it
+        # was the longest deaf stretch left in the file after the fight
+        # loops were fixed.
+        if hear_commands():
+            return False
+        if tried >= LOS_MOVE_TRIES or time.time() >= deadline:
+            break
+        if too_hurt():
+            return False
+        if near_a_house(x, y):
+            continue        # a sidestep onto someone's porch is not a fix
+        tried += 1
+        before = (int(Player.Position.X), int(Player.Position.Y))
+        debug("No line to %s - trying %d,%d." % (label, x, y), HUE_WARN)
+        try:
+            pathfind_to(x, y)
+        except Exception as err:
+            debug("could not walk to %d,%d: %r" % (x, y, err), HUE_WARN)
+            continue
+        if (int(Player.Position.X), int(Player.Position.Y)) == before:
+            continue                # never got there - same rock, next tile
+        if Mobiles.FindBySerial(serial) is None:
+            return False            # it is gone; nothing left to see
+        if can_see(serial) is not False:
+            # Either the client says the line is clear, or it cannot say. We
+            # moved either way, so the next cast is worth trying.
+            log("Moved to %d,%d for a clear line to %s."
+                % (Player.Position.X, Player.Position.Y, label), HUE_WARN)
+            return True
+    return False
 
 
 def kill(serial, label, hits):
@@ -3539,8 +5593,16 @@ def kill(serial, label, hits):
     casts = 0
     small_casts = 0
     misses = 0
+    unseen = 0          # kept apart from misses: the two have different cures
     interrupts = 0
     while casts < KILL_MAX_CASTS and time.time() < deadline:
+        # Told to move on mid-fight. The monster is let go of so the next
+        # scan does not walk straight back into it, and the word is left
+        # standing for the caller - see hear_commands.
+        if hear_commands():
+            log("Told to move on - leaving %s." % label, HUE_WARN)
+            Misc.IgnoreObject(serial)
+            return "interrupted"
         if too_hurt():
             return "escape"
         mob = Mobiles.FindBySerial(serial)
@@ -3574,7 +5636,8 @@ def kill(serial, label, hits):
 
         # It was bigger than the table said: four arrows in and still mostly
         # healthy. Up to the bolt for the rest of the fight.
-        if spell == SPELL_SMALL and small_casts >= SPELL_UPGRADE_AFTER:
+        if (not SINGLE_SPELL_ONLY and spell == SPELL_SMALL
+                and small_casts >= SPELL_UPGRADE_AFTER):
             pct = health_pct(mob)
             if pct is not None and pct >= SPELL_UPGRADE_HEALTH_PCT:
                 log("%s is still at %d%% after %d %s - switching to %s."
@@ -3609,12 +5672,24 @@ def kill(serial, label, hits):
         if outcome == "recovering":
             kite_pause(serial, KILL_RECOVER_MS)
             continue
-        if outcome in ("unseen", "far"):
-            # Aimed and refused. Step in a little - but no closer than the
+        if outcome == "unseen":
+            # TERRAIN, NOT DISTANCE - so do not step at it. A mountain face
+            # is not walkable: the step never happens, and this used to burn
+            # three casts standing still and then drop the fight. Go round.
+            unseen += 1
+            moved = (unseen < LOS_GIVE_UP
+                     and reposition_for_sight(serial, label))
+            if not moved:
+                log("No line of sight to %s from anywhere nearby - leaving "
+                    "it while we are at this spot." % label, HUE_WARN)
+                remember_unsightable(serial, label)
+                Misc.IgnoreObject(serial)
+                return "gave up"
+            continue                    # new ground - the cast is the judge
+        if outcome == "far":
+            # Out of range, which a step DOES fix - but no closer than the
             # spell needs, so this cannot become walking into its reach.
-            debug("%s: %s - closing a little." % (
-                label, "no line of sight" if outcome == "unseen"
-                else "out of range"), HUE_WARN)
+            debug("%s: out of range - closing a little." % label, HUE_WARN)
             misses += 1
             if misses >= 3:
                 log("%s cannot be hit from here - leaving it." % label,
@@ -3657,9 +5732,29 @@ def clear_hostiles(exclude_serial=None, range_tiles=None):
     found = hostiles_near(range_tiles, exclude_serial)
     if not found:
         return None
+
+    # A CROWD GETS A FIELD BEFORE ANYTHING IS FOUGHT ONE AT A TIME.
+    #
+    # defend() has done this since it was written, but defend() only runs
+    # while a tame is in progress. THIS is the path that runs between tames,
+    # which is where a pack actually walks up on you - and it went straight
+    # to killing them one at a time, which is what you saw with the red
+    # savages. The Wildfire does not replace the fight: whatever survives it
+    # is still killed below, and one that will not cast changes nothing.
+    crowd = [row[0] for row in found]
+    if len(crowd) >= max(2, WILDFIRE_MIN_ENEMIES):
+        wildfire_the_crowd(crowd, exclude_serial)
+
     mob, label, hits = found[0]
     outcome = kill(int(mob.Serial), label, hits)
     clear_cursor()
+
+    # The fight was called off by a spoken word. "ignore" was about the
+    # thing being fought, and that is what was just let go of, so it is
+    # spent here. "skip" is about the rune and is left standing for
+    # work_spot, which is the only place that can leave one.
+    if outcome == "interrupted":
+        take_ignore()
     return outcome
 
 
@@ -3730,10 +5825,12 @@ def chat_say(phrase):
 
 
 def sleep_ms(total):
-    """Pause in slices, so Stop is noticed."""
+    """Pause in slices, so Stop and the spoken words are both noticed."""
     end = time.time() + max(0, int(total)) / 1000.0
     while time.time() < end:
         Misc.Pause(min(SLEEP_SLICE_MS, max(1, int((end - time.time()) * 1000))))
+        if hear_commands():
+            return
 
 
 def openAR():
@@ -3862,6 +5959,7 @@ def ar_enter_folder(name):
     wanted = (name or "").strip().lower()
     seen = []
     for _ in range(AR_MAX_PAGES):
+        hear_commands()         # a gump wait per page; hear, do not abandon
         current, total = ar_page_info()
         folders, _runes = parse_ar_page()
         for button in sorted(folders):
@@ -3923,6 +6021,7 @@ def collect_runes():
     if not ar_goto_page(1):
         log("Could not rewind to page 1 of the folder.", HUE_WARN)
     for _ in range(AR_MAX_PAGES):
+        hear_commands()         # a gump wait per page; hear, do not abandon
         current, total = ar_page_info()
         _folders, runes = parse_ar_page()
         for button in sorted(runes):
@@ -3961,6 +6060,7 @@ def find_rune(name):
     if not ar_goto_page(1):
         return None
     for _ in range(AR_MAX_PAGES):
+        hear_commands()         # a gump wait per page; hear, do not abandon
         current, total = ar_page_info()
         _folders, runes = parse_ar_page(ensure_open=False)
         for button in sorted(runes):
@@ -3998,6 +6098,8 @@ def walk_to_point(x, y, tolerance, timeout_ms):
     pathfound = False
     stuck = 0
     while time.time() < deadline:
+        if hear_commands():
+            return False
         gap = max(abs(Player.Position.X - x), abs(Player.Position.Y - y))
         if gap <= tolerance:
             return True
@@ -4123,6 +6225,10 @@ def emergency_escape():
         return False
 
     for button, name, coord in options[:max(1, int(ESCAPE_MAX_TRIES))]:
+        # Heard, never obeyed here - the same rule escape_and_recover
+        # follows. This loop is about not dying; the word keeps until the
+        # character is somewhere safe to spend it.
+        hear_commands()
         log("  recalling to %s." % name, HUE_WARN)
         Gumps.SendAction(AR_GUMPID, button)
         Misc.Pause(ESCAPE_SETTLE_MS)
@@ -4141,6 +6247,13 @@ def escape_and_recover():
     deadline = time.time() + RESUME_WAIT_MS / 1000.0
     said = False
     while time.time() < deadline:
+        # HEARD BUT NOT OBEYED HERE, deliberately. This is the one loop that
+        # is about staying alive rather than about which animal to work, and
+        # breaking out of it to go and tame something at low health would be
+        # taking the words more literally than they were meant. The flags are
+        # sticky, so whichever was said is acted on the moment the recovery
+        # is over.
+        hear_commands()
         if Player.IsGhost:
             return
         if player_health_pct() >= RESUME_HITS_PCT:
@@ -4197,6 +6310,7 @@ def sweep_strays():
     """Deed every pet we tamed that is still following. How many were deeded."""
     deeded = 0
     for serial, rec in list(_our_tames.items()):
+        hear_commands()         # pets do not recall with you - hear, finish
         mob = Mobiles.FindBySerial(serial)
         if mob is None:
             # Gone: deeded, died, or out of sight. If it was ours and is out
@@ -4243,6 +6357,8 @@ def work_spot(rune_name):
     """
     _hostile_verdict.clear()
     forget_threats()
+    forget_unsightable()
+    forget_houses()
     deadline = time.time() + SPOT_MAX_MS / 1000.0
     quiet_since = time.time()
     tamed = 0
@@ -4251,6 +6367,12 @@ def work_spot(rune_name):
     while time.time() < deadline:
         if Player.IsGhost:
             return "dead"
+
+        if take_skip():
+            log("%s: skipped by hand - %d tamed, %d killed here."
+                % (rune_name, tamed, killed), HUE_GOOD)
+            sweep_strays()      # pets do not come with us
+            return "skipped"
         if too_hurt():
             if _our_tames:
                 log("Leaving with %d tamed pet(s) not yet deeded - they stay "
@@ -4290,6 +6412,13 @@ def work_spot(rune_name):
         species = None
         serial = None
         for mob in find_candidates():
+            # identify() is a tooltip read per candidate and there can be a
+            # screenful. Breaking out leaves species as None, which drops to
+            # the idle branch below and straight back to take_skip() at the
+            # top of this loop - which is the one place that knows what
+            # leaving the rune means.
+            if hear_commands():
+                break
             species = identify(mob)
             if species is not None:
                 serial = mob.Serial
@@ -4312,16 +6441,31 @@ def work_spot(rune_name):
             continue
 
         label = species["name"]
+
+        # Said while the last one was being walked at, identified or fought.
+        # Without this the word is carried into the NEXT creature and writes
+        # off the wrong one - or, if nothing consumes it, is lost entirely.
+        if take_ignore():
+            log("IGNORE heard - writing %s off for this run without "
+                "starting on it." % label, HUE_GOOD)
+            Misc.IgnoreObject(serial)
+            drop_never_attempted(serial, label)
+            Misc.Pause(500)
+            continue
+
         log("Found %s at %d tiles." % (label, Player.DistanceTo(mob)))
+        watch("working %s" % label, mob)
         remember_tame(serial, label)
-        result = tame(serial, label)
+        tried = [False]
+        result = tame(serial, label, tried)
         quiet_since = time.time()
 
         # Whatever tame() concluded, if the creature is our pet now the tame
         # went through - its message was missed somewhere - and it is
         # handled as the success it is. Anything else is dropped from the
         # stray list, so sweep_strays never re-reads it.
-        if result in ("skip", "unreachable", "exhausted", "lost"):
+        if result in ("skip", "unreachable", "stuck", "exhausted", "lost",
+                      "noattempt", "ignored"):
             if Mobiles.FindBySerial(serial) is not None and is_our_pet(serial):
                 log("%s turned out to be tamed after all." % label, HUE_GOOD)
                 result = "success"
@@ -4341,9 +6485,40 @@ def work_spot(rune_name):
             return "fled"
         elif result == "abort":
             return "abort"
-        elif result in ("skip", "unreachable", "exhausted"):
+        elif result in ("skip", "unreachable", "stuck", "exhausted",
+                        "noattempt", "ignored"):
+            gone = Mobiles.FindBySerial(serial)
             log("Giving up on %s (%s)." % (label, result), HUE_WARN)
+            if gone is not None:
+                watch("gave up on %s - %s" % (label, result), gone)
+            else:
+                watch("gave up on %s - %s (gone from the list)"
+                      % (label, result))
             Misc.IgnoreObject(serial)
+            # Never cast at = never will be, from here. Razor's ignore list is
+            # wiped at the top of every lap, so without this the same
+            # house-bound animals are walked at again every single lap.
+            #
+            # "ignored" is written off whether or not a tame went at it: you
+            # looked at it and said no, which the next lap must not overrule.
+            #
+            # "stuck" likewise: the character never went anywhere trying
+            # to reach it, and next lap it would stand in the same place
+            # for the same thirty seconds.
+            #
+            # "SKIP" IS WRITTEN OFF TOO, by your rule of 2026-11-01:
+            #
+            #     skip   > ignore current creature > move on
+            #     ignore > ignore current creature if there is one > move on
+            #
+            # This file used to argue the opposite - that the rune is being
+            # left, not the animal, so a skip should cost nothing. That was
+            # wrong in practice: the word gets said BECAUSE the creature in
+            # hand is going nowhere, and sparing it meant the next lap
+            # walked at the same one again. The two words now differ only
+            # in scope - skip leaves the rune as well.
+            if result in ("ignored", "stuck", "skip") or not tried[0]:
+                drop_never_attempted(serial, label)
         Misc.Pause(500)
 
     log("%s: %d minute(s) up - %d tamed, %d killed here."
@@ -4439,6 +6614,10 @@ def one_lap(lap):
     log("--- lap %d ---" % lap, HUE_GOOD)
     # A fresh look at every spot. What was unreachable or out-fought last lap
     # may not be this time. This resets Razor's whole ignore list.
+    #
+    # It does NOT clear _never_attempted. A creature we were never able to
+    # cast at is behind a wall, and a wall is still there next lap - which is
+    # the whole reason that memory is kept apart from this one.
     if lap > 1:
         Misc.ClearIgnore()
     if not go_to_spot_folder():
@@ -4449,6 +6628,7 @@ def one_lap(lap):
         return "nobook"
 
     for page, button, name, coord in runes:
+        hear_commands()
         if Player.IsGhost:
             return "dead"
         log("recalling to %s" % name)
@@ -4463,6 +6643,19 @@ def one_lap(lap):
 def main():
     if not preflight():
         return
+    # Cursors start at NOW, so nothing said before the run counts as
+    # a command, and nothing written off in a previous run carries in.
+    prime_ignore_listener()
+    prime_skip_listener()
+    # A window left over from a previous run would sit there looking
+    # current. Start it empty.
+    close_watch()
+    del _watch_rows[:]
+    _watch_last[0] = ""
+    forget_never_attempted()
+    forget_cashed()
+    # Anything already full when the run starts, before a single lap.
+    cash_full_deeds()
     try:
         lap = 0
         while True:
@@ -4493,6 +6686,11 @@ def main():
         except Exception:
             pass
         log("Stopped. Target cursor released.", HUE_INFO)
+        # The window is deliberately LEFT ON SCREEN. However this ended -
+        # the Stop button most of all - the last thing it had hold of is
+        # what is worth reading, and closing it takes that away at exactly
+        # the moment it is wanted. Right-click it to dismiss it.
+        watch("stopped - the line above is what it had hold of")
 
 
 main()

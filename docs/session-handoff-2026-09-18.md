@@ -53,6 +53,267 @@ the running copy still had the stale-snapshot ordering bug. The usual warning
 in `CLAUDE.md` is about editing only the repo copy; this is what it looks like
 when it happens.
 
+## AFK Fisher — looting the corpses (2026-11-15)
+
+A sea serpent killed off the boat leaves a corpse at your feet, and it used to
+sit there while the boat sailed away from it.
+
+`grabCorpses()` runs on every cast and once more before the boat moves. It
+looks for corpses on the ground within `GRAB_RANGE`, and if there are any it
+says the shard's own `[grab` in chat - the same way `moveBoat()` steers.
+
+**Nothing here was derived from memory.** The corpse is the one `COVFarm.py`
+has been looting for months, and its Item Inspector dump is recorded there:
+
+    Name:   a slasher of veils corpse
+    ItemID: 0x2006      Corpse: Yes      Ground: Yes
+    Amount: 741         <- the creature's BODY value, not a quantity
+
+0x2006 is every creature's corpse graphic; what died is in `Amount`.
+
+**The one number that is not carried over is the reach.** `GRAB_RANGE = 5`,
+because that is what the user gives for the command. COVFarm's own comment
+says *"about 2.5 tiles on this shard"*, which was an estimate from watching it
+work rather than anything the server said. Searching further than the command
+reaches is the safe direction to be wrong: the cost is one line of speech, and
+the corpse is dropped after `GRAB_TRIES`. Searching less far loses loot
+silently, which is the failure you never see.
+
+### What stops it nagging
+
+`[grab` reports nothing back, so **the corpse going away is the only signal
+there is**. A corpse that does *not* go away is usually not a fault at all -
+it means what is left in it is not on your grab list - so after `GRAB_TRIES`
+(2) it goes on Razor's ignore list and is never looked at again that run.
+Without that, the script would say `[grab` at the same empty corpse on every
+cast for the rest of the night. The search passes `considerIgnoreList=True`,
+which is what makes the ignore actually do anything.
+
+Looting adds weight, so `grabCorpses()` empties the pack into the key first if
+the character is already at its limit - the same guard `grabSteaks()` uses,
+for the same reason: an overweight character cannot pick anything up and the
+loot just stays where it is.
+
+### Order in the loop
+
+Before `moveBoat()`, deliberately. The boat goes eight tiles and the command
+reaches five, so a corpse not looted before "Forward one" is gone for good -
+the same reasoning that already had the big fish cut before the boat moves.
+
+### Deploying it
+
+**Not by copying the repo file over.** The repo ships zeroed serials and the
+live copy carries `player`, `storage`, `treasure`, `trash`, `dagger` and
+`masterKey = True`; a straight copy wipes all six. The change is an insertion
+plus two edits in the run loop, none of them anywhere near the config band, so
+the same patch script was pointed at the live file instead and the diff
+afterwards is the same six config lines it was before - and nothing else.
+
+Proved by mutation: 11 breaks, all 11 named by the suite, 0 survived, 0
+errored. Two needed sharpening first - one check read `player.said[0]`, which
+raises on the very mutation it was there to catch, and the off-switch test ran
+against an empty world so it passed whether the flag was honoured or not.
+
+**Not yet run in game.**
+
+## AFK Fisher — the keys decide, and the MIB run waits (2026-11-15)
+
+Three passes over this in one session, and the last two were driven by
+evidence rather than by taste. What shipped:
+
+### The keys decide what is kept, and they are asked ONCE
+
+> *"so any fish or fish steaks that do not go into the key, will be trashed."*
+
+> *"i would like it to be reduced to 1 time ... storing the fish, nets, and
+> mibs at the same time, then cutting the fish, leaving the fish steaks there
+> until next store attempt, if fish steaks remain after next storage, they get
+> thrown away."*
+
+The Fisherman's Keepsakes key holds six pages of named fish and the fishing
+quests count what is **stored**:
+
+    Bonefish 478   Haddock 347   Cape Cod 365   Black Seabass 385
+    Tarpon 364     RedSnook 374  Gray Snapper 402   Cobia 363 ...
+
+So no list of what to keep is written down anywhere, and none should be - the
+key already knows. A trip is three steps, each once:
+
+    1. press the keys ONCE       everything wanted goes in together
+    2. bin what is left          only what the LAST press also left behind
+    3. cut what the key refused  the steaks stay for next trip's press
+
+**A middle version cut first and would have destroyed quest stock** - "cut all
+fish except bone fish" spared Bonefish and shredded Haddock, Cape Cod and
+forty others. It never reached the live folder; the screenshots of the key
+caught it.
+
+### Why once, and what replaced the second press
+
+    System: You must wait 1.9 more seconds before you can fill all keys.
+
+The shard rate-limits the fill, and the message says **all keys** - one timer
+shared across every key, not one per key. The trip used to press three times
+(before the cutting, after it for the steaks, and once more inside the bin to
+tell a slow move from a refusal), so it was walking into that on purpose.
+
+What the third press was for is now done by time: **a thing has to survive two
+trips' presses before it is binned.** Within one trip a slow server move looks
+exactly like a refusal; across two, minutes apart, it cannot. It is remembered
+by serial, so a pile of junk steaks does not get a fresh reprieve every time
+another merges into it.
+
+`fillGate()` still exists for the multi-key setups - `KEY_FILL_COOLDOWN_MS`,
+one clock for all keys - but with one press a trip it should never have to
+wait for anything.
+
+Three things the ordering needs, each of which destroys something otherwise:
+
+  * **the floor cannot wait, the pack can.** `cutFish()` also runs from the
+    run loop after every cast, so "keys first" alone was not enough. The loop
+    cuts `"ground"` only - a big fish at your feet is gone when the boat moves
+    eight tiles, and no key ever sees one. The pack waits;
+  * **no press, no knife.** If the key's menu does not open, nothing was
+    offered, so nothing has been passed on and the pack must not be cut. The
+    bin already refused on a failed press; the knife did not, and that was
+    worse - the bin throws away what the key would not take, the knife
+    destroys what it would;
+  * **a ground pass takes only the ground.** Restored from the old code once
+    the split made it load-bearing again.
+
+`keepWhole = ["bone fish"]` is belt and braces: never cut, never binned.
+
+### The bottles are opened where they land
+
+The 45-minute batch is gone. A Message in a Bottle is opened BETWEEN CASTS, a
+couple at a time, from wherever it is sitting - the top level of the pack, or
+inside the loot bag.
+
+> *"would it be easier if we just opened the bottle as soon as we fished it
+> up"* ... *"and if we leave the following bag open, we can see when they
+> appear here as well, and open them directly in the bag, so we would not
+> even have to run the newmibopener script."*
+
+Both right, and the second one is the interesting half. MIBOpener.py leaves
+bags shut and its reason is the COST of searching them: *"a container's
+contents are only current just after it is opened, so searching bags means
+re-opening every one of them on every count - and the count runs twice per
+bottle."* Once per cast is not a hundred times. The bag is re-opened the way
+`refreshPack()` already re-opens the backpack, and then a bottle in it is
+just an item in your pack - `UseItem` does not care which container it is in.
+
+That deletes the live bug of 15:10 rather than working around it. It opened
+NONE of 109 bottles because a hundred `UseItem`s went out back to back into
+the server's action cooldown, on top of a hundred organizer drags still
+landing. One per cast cannot do that: the fishing paces it at eight and a
+half seconds.
+
+    openBottlesEnabled  on
+    MIB_PER_CAST        1       (2 drains a backlog and is still safe)
+    lootBag             0       found by graphic 0x0E76 + hue 0x04F2
+    MIB_SCRIPT          ""      the hand-over is OFF; it was what failed
+
+`newmibopener.py` is not run at all now. The code that hands over is still
+there - put a name back in `MIB_SCRIPT` - and the "mib 2 backpack" agent
+still runs on the 45-minute timer, but with bottles opened inside the bag it
+is belt and braces. Set `ORGANIZER_AGENT = ""` and nothing is lost.
+
+THE COUNT IS THE PROOF. The bottle is consumed when it opens, so the number
+falling is the only thing that says it worked. A count that does not move
+means the server refused - almost always the cooldown - and it stops rather
+than hammering: the next cast is seconds away.
+
+### Which loot bag - by serial, or not at all
+
+> *"lets make sure it's looking in the right bag for the mib's, as i see it
+> opening the other loot bag with my master key in it."*
+
+Two bags on graphic `0x0E76`, and the hue did not separate them - so the
+fallback was a coin flip and it lost. **The way it loses is silent**: the
+wrong bag simply has no bottles in it, so nothing looks broken and the real
+ones are never opened.
+
+`findLootBag()` gives three answers and guesses at nothing:
+
+  * `lootBag` set → that bag, with no graphic search at all;
+  * not set, ONE match → that one, and it says which, once, so a wrong
+    guess is visible;
+  * not set, MORE THAN ONE → **refused**, naming every serial it found so
+    one can be pasted into the setting.
+
+The same rule `combine_ro_books.py` lives by for its books, for the same
+reason: both mistakes it can make are quiet ones.
+
+### A bare `except` hid a real breakage
+
+The live copy had been edited to use the serial - the right instinct - and
+the call came out as:
+
+    Items.FindAllByID(LOOT_BAG_SERIAL, LOOT_BAG_ID, LOOT_BAG_HUE,
+                      pack.Serial, -1, False)
+
+`FindAllByID` takes **five** arguments: `(itemid, color, container, range,
+considerIgnoreList)`. So every one is shifted - the serial passed as an item
+id, the item id as a hue, the hue as a container - and there is one too many,
+which raises `TypeError` **before any search happens**.
+
+And this swallowed it:
+
+    except Exception:
+        found = []
+
+So `refreshBag()` returned `None`, no bag was looked in, and **it read as
+fixed**: it had stopped opening the wrong bag by opening none at all.
+Verified against the live file in the test harness - `refreshBag()` returned
+`None` with *zero searches made*.
+
+"Nothing was found" and "it threw" are different answers and must not look
+the same. The exception is reported now, once, saying it is a broken call
+rather than an empty pack.
+
+### The script is what was closing your bags
+
+> *"bags get closed by the script for some reason, something to do with it
+> scanning things i think?"*
+
+It is `refreshPack()`. It does `Items.UseItem(backpack)` to force a fresh
+snapshot - the only cure for `Item.Contains` being a snapshot, which is the
+bug that made cutting look broken - and the client drops the child container
+windows every time the parent is re-opened. Seven call sites, and the bottle
+counting reached it four times per bottle.
+
+`CONTAINER_REFRESH_MS` (2000) stops a container being re-opened again within
+two seconds. **It is for LOOKING, never for looking after doing**: anything
+that has just changed a container asks for a forced read, and the suite made
+that distinction the hard way - the first version throttled the read inside
+`cutFish()` and a cut fish, still present in the snapshot from before the
+cut, was knifed twelve more times.
+
+    cutFish       forced   it just knifed something
+    binRefused    forced   the key press just emptied the pack
+    openBottles   forced   on the count AFTER the use, not the one before
+
+### Deploying
+
+`chef` is a NEW setting and the live copy had none, so it ships 0. At 0 the
+ordinary steaks go to whichever other key will take them, and the Keepsakes
+key does list Fishsteak and Raw Fishsteak.
+
+The deploy is the documented one: the repo file written to live with the
+config lines carried across, checked afterwards so the only differences are
+those settings. `tools/`-less, in the scratchpad, and it verifies rather than
+trusts.
+
+### Proved by mutation
+
+11 breaks across the ordering and the bottle wait, all named, 0 survived, 0
+errored. Three needed the tests sharpening first, and every one of them was
+the same lesson: `list.index` RAISES when the value is absent, and absent is
+exactly what the mutation produces — so an errored mutation proves nothing.
+
+**The cut/bin half has not been run in game.** The MIB half has, which is how
+the bottle bug was found.
+
 ## COVFarm — the live copy carries two tuned values
 
 `Scripts/COVFarm.py` and the live copy differ in **config only**, and both

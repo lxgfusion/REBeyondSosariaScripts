@@ -490,6 +490,102 @@ def main():
 
     print()
     print("=" * 96)
+    print("7. THE KEY'S OWN STOCK IS IGNORED - four sets means four batches")
+    print("=" * 96)
+    print("   Everything this script crafts goes INTO the key, so the key")
+    print("   holds the last run's work when the next one starts.")
+    print()
+
+    check("the setting exists and is on by default",
+          conf.get("IGNORE_STORED_RUNES"), True)
+
+    # THE DECISION IS NOT IN THE COUNTER. runes_already_held() must go on
+    # reporting what the key really holds, or the journal line loses the
+    # figure the operator needs to see what is being ignored.
+    held = calls(funcs, "runes_already_held")
+    check("the counter still reads the key",
+          "cached_storage_balance" in held, True)
+    _held_src = ast.dump(funcs["runes_already_held"])
+    check("and knows nothing about the setting",
+          "IGNORE_STORED_RUNES" in _held_src, False)
+    check("which the decision does",
+          "IGNORE_STORED_RUNES" in ast.dump(funcs["prepare_and_store_one_stat"]),
+          True)
+
+    # ---- the real arithmetic, with the gump world stubbed out -------------
+    rune_said = []
+    asked_for = []
+
+    PROP = {"label": "In Luck", "syllable": "in", "gain_range": (1, 3)}
+    SLOT = {"label": "Neck"}
+
+    rune_env = {
+        "__name__": "ignore_stock_under_test",
+        "log": lambda text, *rest: rune_said.append(text),
+        "RUNECRAFTING_STORAGE_NAME": "Runecrafting Storage",
+        # 7 loose in the pack, 1,240 already banked in the key.
+        "count_rune_amount": lambda prop: 7,
+        "stored_rune_row": lambda prop: "in-luck",
+        "cached_storage_balance": lambda key, row: 1240,
+        "runes_already_held": lambda prop: (7, 1240),
+        # 50 stand-ins, and a simulation that wants 900 runes for them.
+        "find_slot_items": lambda slot, restrict_serials=None: [0] * 50,
+        "estimate_applications_needed":
+            lambda items, prop, target: (0, 900, 44.0, 6.0),
+        "craft_n_runes": lambda prop, n: (asked_for.append(n), n)[1],
+        "absorb_backpack_into_key": lambda key: True,
+    }
+    rune_body = [n for n in load(SCRIPT).body
+                 if (isinstance(n, ast.FunctionDef)
+                     and n.name in ("stored_rune_count",
+                                    "available_rune_amount",
+                                    "prepare_and_store_one_stat"))
+                 or (isinstance(n, ast.Assign) and len(n.targets) == 1
+                     and getattr(n.targets[0], "id", None)
+                     in ("IGNORE_STORED_RUNES", "_IGNORED_STOCK_SAID"))]
+    exec(compile(ast.Module(body=rune_body, type_ignores=[]),
+                 SCRIPT, "exec"), rune_env)
+
+    # THE CHOKEPOINT. available_rune_amount() is the one definition every
+    # estimate, preview, odds table and working-set size reads the key
+    # through, and it reads it through stored_rune_count().
+    check("the key's row reads as nothing",
+          rune_env["stored_rune_count"](PROP), 0)
+    check("so every estimate prices the pack alone",
+          rune_env["available_rune_amount"](PROP), 7)
+    check("and the policy is announced once, not once per estimate",
+          len([t for t in rune_said if "IGNORE_STORED_RUNES" in t]), 1)
+
+    # THE NUMBER THAT MATTERS: what craft_n_runes() is actually asked for.
+    rune_said[:] = []
+    check("a stocking pass runs",
+          rune_env["prepare_and_store_one_stat"](PROP, SLOT, 100), True)
+    check("the full batch is crafted, less only what is in the pack",
+          asked_for, [893])
+    check("and the journal still says what the key holds",
+          any("1240" in t for t in rune_said), True)
+    check("and that it is being ignored",
+          any("IGNORED" in t for t in rune_said), True)
+
+    # THE OLD BEHAVIOUR, PINNED. This is the complaint itself: 900 wanted,
+    # 1,240 sitting in the key, nothing crafted and the run calls it done.
+    # Keeping it under test is what proves the setting is the difference.
+    rune_env["IGNORE_STORED_RUNES"] = False
+    rune_env["_IGNORED_STOCK_SAID"][:] = []
+    asked_for[:] = []
+    rune_said[:] = []
+    check("with the setting off the key counts again",
+          rune_env["stored_rune_count"](PROP), 1240)
+    check("and the estimate counts pack plus key",
+          rune_env["available_rune_amount"](PROP), 1247)
+    check("the pass declines to craft",
+          rune_env["prepare_and_store_one_stat"](PROP, SLOT, 100), False)
+    check("nothing was asked for", asked_for, [])
+    check("and it reported that as already stocked",
+          any("Already stocked" in t for t in rune_said), True)
+
+    print()
+    print("=" * 96)
     if FAILURES:
         print("%d FAILURE(S): %s" % (len(FAILURES), ", ".join(FAILURES)))
         return 1

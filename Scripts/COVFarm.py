@@ -111,7 +111,7 @@ import re
 import time
 
 
-SCRIPT_VERSION = "1.7.0"
+SCRIPT_VERSION = "1.9.0"
 
 
 # #############################################################################
@@ -123,7 +123,8 @@ SCRIPT_VERSION = "1.7.0"
 # ##                                                                         ##
 # ##    1. THE MONSTER ......... what to hunt and how far to look            ##
 # ##    2. THE SPELLS .......... opener, attack, and which school they are   ##
-# ##    3. POSITIONING ......... the range band held during the fight        ##
+# ##   2B. DISCORDANCE ........ the song played on it before the spells      ##
+# ##    3. POSITIONING ......... the range band AND the eight firing lines   ##
 # ##    4. DEATH CONFIRMATION .. how a kill is proven                        ##
 # ##    5. LOOTING ............. the grab command, and the camp to return to ##
 # ##    6. CHESTS .............. what happens to the reward chests           ##
@@ -178,6 +179,9 @@ SCAN_RANGE = 20
 #           "location" - target the ground under it. Field spells usually want
 #                        this. If a cast is refused, try the other one.
 #   mana    Do not start the cast below this much mana. 0 to ignore.
+#   line    True if the spell only fires along the EIGHT headings - see
+#           section 3. The character lines itself up before casting one of
+#           these, and does not bother for the others.
 #
 # Wildfire is a SPELLWEAVING spell in stock UO and lays a field on the ground,
 # so it targets a location. Nether Blast is not a stock spell name at all, so
@@ -188,6 +192,10 @@ SPELL_OPENER = {
     "school": "auto",
     "target": "location",
     "mana":   40,
+    # Wildfire lays a FIELD on the ground - an area, not a line - so there
+    # is nothing to line up with. If it turns out to care, set this True and
+    # the opener gets the same treatment as the attack.
+    "line":   False,
 }
 
 SPELL_ATTACK = {
@@ -195,12 +203,100 @@ SPELL_ATTACK = {
     "school": "mastery",          # confirmed: it is in the Book of Masteries
     "target": "mobile",
     "mana":   30,
+    # THE ONE THAT MATTERS. See section 3: this spell fires on eight
+    # headings and nothing off them is touched.
+    "line":   True,
 }
 
 # Recast the opener every this many ms during the fight. Fields expire, so a
 # long fight may want it refreshed. 0 = cast it ONCE per spawn, which is what
 # was asked for.
 OPENER_RECAST_MS = 0
+
+
+# =============================================================================
+# 2B. DISCORDANCE  -  played on it when it spawns, then the fight as normal
+# =============================================================================
+#
+# Discordance is a BARD SKILL, not a spell: it needs an instrument in your
+# pack and it goes through Player.UseSkill rather than Spells.Cast. The song
+# weakens the monster for the rest of the fight, so it is worth the few
+# seconds it costs before the first spell goes out.
+#
+# IT NEVER STOPS THE FIGHT. "Discord the slasher when spawned, and then
+# continue with normal operation" - so whatever the song answers, including
+# never working at all, the opener and the attack follow exactly as before. A
+# bard skill is an advantage to take, not a gate to put the kill behind.
+#
+# WITHOUT AN INSTRUMENT THE SKILL FAILS SILENTLY - no message of any kind.
+# That is why the pack is checked before the skill is ever used, and it is the
+# same lesson FillTameDeeds.py's Peacemaking learned; this is modelled on that
+# function, which is confirmed working on this shard.
+
+DISCORD_ENABLED = True
+DISCORD_SKILL = "Discordance"
+
+# Tries per spawn before giving up on the song and just killing it.
+DISCORD_ATTEMPTS = 3
+
+# Play it again this often during a long fight. Discordance wears off, but 0
+# is "once per spawn", which is what was asked for.
+DISCORD_RECAST_MS = 0
+
+# How long to wait for the server to say what happened, and the gap between
+# answering the instrument picker and the cursor that follows it.
+DISCORD_RESULT_MS = 4000
+DISCORD_SETTLE_MS = 600
+
+# Instrument graphics, copied from FillTameDeeds.py - one of these in the pack
+# is all it takes. A test pins the two lists together: there are no imports in
+# Razor Enhanced, so nothing else can keep them in step.
+INSTRUMENT_IDS = [
+    0x0E9C,     # drums
+    0x0E9D,     # tambourine
+    0x0EB1,     # harp
+    0x0EB2,     # lap harp
+    0x0EB3,     # lute
+    0x2805,     # bamboo flute
+    0x403B,     # aud char
+    0x4C3E,     # cello
+    0x4C5A,     # cowbell
+]
+
+# ---------------------------------------------------------------------------
+# WHAT THE SERVER SAYS. Matched as CASE-INSENSITIVE FRAGMENTS, not whole
+# lines, so a shard that words one of these differently still matches on the
+# distinctive part of it.
+#
+# THE WORDING IS UNCONFIRMED ON THIS SHARD. These are stock ServUO
+# Discordance strings, and the Peacemaking ones next door in FillTameDeeds
+# were taken from source and then confirmed in game - these have not been.
+# So when none of them matches, the script PRINTS WHAT THE SERVER ACTUALLY
+# SAID and tells you which list to put it in. That turns a wrong guess here
+# into a one-run fix instead of a song that silently never works.
+# ---------------------------------------------------------------------------
+
+DISCORD_PICK_INSTRUMENT = "What instrument shall you play?"    # 500617
+
+DISCORD_MSG_SUCCESS = [
+    "suppressing your target",
+    "play jarring music",
+]
+DISCORD_MSG_ALREADY = [
+    "already in discord",
+]
+DISCORD_MSG_HOPELESS = [
+    "song of discord would have no effect",
+    "no chance of discording",
+]
+DISCORD_MSG_FAILED = [
+    "fail to disrupt",
+    "failed to disrupt",
+    "play poorly",
+]
+DISCORD_MSG_NO_INSTRUMENT = [
+    "no longer in your backpack",
+]
 
 
 # =============================================================================
@@ -233,6 +329,80 @@ MAX_CAST_DISTANCE = 10
 # those waits is now broken into KITE_TICK_MS slices with a distance
 # correction between each, so nothing can close on you unanswered.
 KITE_TICK_MS = 150
+
+
+# -----------------------------------------------------------------------------
+# NETHER BLAST ONLY FIRES ALONG EIGHT LINES
+#
+# The blast goes out from the caster on one of eight headings - N, S, E, W and
+# the four diagonals, the way an old D-pad only knows eight directions.
+# Anything not standing on the chosen line is not touched, however close it is
+# and however well the cast goes.
+#
+# So "five tiles away" is not enough on its own. Of all the tiles five away,
+# only EIGHT can hit (M is the monster, X is a tile that can hit it):
+#
+#         X . . . X . . . X
+#         . . . . . . . . .
+#         . . X . X . X . .
+#         . . . . . . . . .
+#         X . . . M . . . X          (four tiles trimmed off each arm
+#         . . . . . . . . .           to keep this readable)
+#         . . X . X . X . .
+#         . . . . . . . . .
+#         X . . . X . . . X
+#
+# THE CONDITION READS THE SAME FROM EITHER END, which is what makes it cheap:
+# if the monster is on one of our eight lines then we are on one of its eight
+# lines. Either way it is
+#
+#     dx == 0         same column, so straight up or down
+#     dy == 0         same row, so straight left or right
+#     |dx| == |dy|    one of the four diagonals
+#
+# HELD CONTINUOUSLY, like the distance band and for exactly the same reason: a
+# cast takes seconds and the monster walks for all of them, so a line checked
+# once at the top of the loop is gone by the time the spell goes off. Both are
+# corrected by the SAME single step, chosen together rather than in turn - see
+# best_step_offset for why that matters.
+KEEP_ALIGNED = True
+
+# How long to spend lining up before giving up and casting anyway.
+#
+# Covetous has walls. A tile that would be on the line is not always one that
+# can be stood on, and a fight that never casts is worse than a cast that
+# misses: without this the character would shuffle against a wall until
+# FIGHT_TIMEOUT_MS ran out. The log says when it happens, once per fight, so
+# a standoff spot that never lines up is visible rather than silent.
+ALIGN_TIMEOUT_MS = 4000
+
+
+# -----------------------------------------------------------------------------
+# WALLS  -  how long a heading that did not work is avoided
+#
+# Covetous is a dungeon and the monster is faster than a careful script. It
+# pins the character against a wall, the correction says "step away", away is
+# into the wall - and Player.Run REPORTS SUCCESS while the character does not
+# move an inch. Left alone that is a loop: the same blocked heading chosen
+# again every KITE_TICK_MS for the rest of the fight, with the boss in melee
+# range the whole time. "He can pin us and we try to walk to a wall and get
+# stuck."
+#
+# So a step that did not move us is remembered and left out of the next
+# choice, which makes the scorer take its next best option - usually sliding
+# ALONG the wall, which is how you get out from behind a pin. NO MAP DATA IS
+# NEEDED for this: the position either changed or it did not, and that is a
+# more honest answer about this tile than any tile table would give.
+#
+# JUDGED ON THE NEXT TICK, not straight after the step. The position comes
+# back from the server, so reading it immediately would mark perfectly good
+# steps as walls and the character would talk itself into standing still.
+#
+# REMEMBERED BRIEFLY. The monster moves, so the step we want changes with it,
+# and a wall learned ten seconds ago may have nothing to do with where we are
+# standing now. Long enough not to re-try the same wall on every tick; short
+# enough that nothing is ruled out for long.
+WALL_MEMORY_MS = 1500
 
 
 # =============================================================================
@@ -571,6 +741,11 @@ STUCK_LIMIT = 8                 # identical positions before calling it stuck
 # Give up on a single fight after this long and go back to waiting.
 FIGHT_TIMEOUT_MS = 10 * 60 * 1000
 
+# Give up on a FLEE after this long. It was a bare 20.0 inside flee_from -
+# the one timing number in this file that was not here with the others, and
+# the one that decides how long a cornered character keeps trying to run.
+FLEE_TIMEOUT_MS = 20 * 1000
+
 DEBUG = True
 
 
@@ -704,23 +879,35 @@ def distance_to(mob):
         return math.sqrt(dx * dx + dy * dy)
 
 
+# The eight headings Player.Run accepts, and what each one does to the
+# position. X grows EAST, Y grows SOUTH. "Right", "Down", "Left" and "Up" are
+# Razor's own names for the four DIAGONALS, which is why they do not read like
+# compass points - "Down" is south-east, not south.
+DIRECTION_DELTA = {
+    "North": (0, -1), "Right": (1, -1), "East": (1, 0), "Down": (1, 1),
+    "South": (0, 1), "Left": (-1, 1), "West": (-1, 0), "Up": (-1, -1),
+}
+
+# Built from the table above rather than written out beside it, so there is
+# one table to keep right instead of two that can quietly disagree.
+DELTA_DIRECTION = dict((delta, name)
+                       for name, delta in DIRECTION_DELTA.items())
+
+# The eight steps in a FIXED order, so a tie between two equally good ones
+# breaks the same way every time. Arbitrary but stable settles on a tile;
+# a tie broken differently each tick makes the character shuffle between two.
+STEP_DELTAS = sorted(DIRECTION_DELTA.values())
+
+
 def direction_name(dx, dy):
-    """UO directions. X grows EAST, Y grows SOUTH."""
-    if dx > 0 and dy < 0:
-        return "Right"      # NE
-    if dx > 0 and dy > 0:
-        return "Down"       # SE
-    if dx < 0 and dy > 0:
-        return "Left"       # SW
-    if dx < 0 and dy < 0:
-        return "Up"         # NW
-    if dx > 0:
-        return "East"
-    if dx < 0:
-        return "West"
-    if dy > 0:
-        return "South"
-    return "North"
+    """The heading that moves us in the direction of (dx, dy).
+
+    X grows EAST, Y grows SOUTH. (0, 0) has no heading at all; "North" comes
+    back for it because every caller has already decided it is moving.
+    """
+    sign_x = (dx > 0) - (dx < 0)
+    sign_y = (dy > 0) - (dy < 0)
+    return DELTA_DIRECTION.get((sign_x, sign_y), "North")
 
 
 def step(direction):
@@ -750,19 +937,223 @@ def step_toward(mob):
     return step(direction_name(dx, dy))
 
 
-def hold_distance(mob):
-    """One correction step. True if we are in the band and can cast."""
-    gap = distance_to(mob)
+def offset_to(mob):
+    """(dx, dy) from where we are standing to the monster."""
+    return (mob.Position.X - Player.Position.X,
+            mob.Position.Y - Player.Position.Y)
 
+
+def chebyshev(dx, dy):
+    """The distance UO itself uses for range: the longer leg, not the
+    hypotenuse.
+
+    Five east and five south is FIVE tiles away in UO, not seven. That is
+    exactly where this spell's diagonals put the character, so measuring it
+    any other way would read every diagonal standoff as outside the band.
+    """
+    return max(abs(dx), abs(dy))
+
+
+def misalignment(dx, dy):
+    """Tiles off the nearest of the eight lines. 0 means it can be hit.
+
+    There are only three ways to be on a line - share the column, share the
+    row, or sit on a diagonal - so the answer is whichever of those three is
+    nearest, which is also the one the fewest steps will reach.
+    """
+    return min(abs(dx), abs(dy), abs(abs(dx) - abs(dy)))
+
+
+def aligned(dx, dy):
+    """Is the monster on one of our eight firing lines?"""
+    if dx == 0 and dy == 0:
+        return False          # standing on it: there is no heading to fire
+    return misalignment(dx, dy) == 0
+
+
+def band_penalty(gap):
+    """How far outside the standoff band a distance is. 0 = inside it."""
     if gap < DISTANCE_MIN:
-        step_away_from(mob)
-        Misc.Pause(MOVE_PAUSE_MS)
-        return False
+        return DISTANCE_MIN - gap
     if gap > DISTANCE_MAX:
-        step_toward(mob)
+        return gap - DISTANCE_MAX
+    return 0
+
+
+def best_step_offset(dx, dy, blocked=None, prefer=None):
+    """The single step that best serves EVERY goal, or None to stand still.
+
+    Nine candidates - the eight headings and staying put - scored in ONE
+    place, because the band and the firing line have to be chosen together.
+    Correcting them in turn is what makes a character shuffle for ever: a
+    step that fixes the distance and ruins the line, then a step back that
+    fixes the line and ruins the distance.
+
+    The score IS the priorities, in order:
+
+      1. inside the band       - outside it nothing can be cast at all;
+      2. on one of the eight   - inside the band but off the line, the cast
+         lines                   is mana spent on nothing;
+      3. out at `prefer`       - when a caller asks for a particular
+                                 distance within the band;
+      4. not moving            - with all of the above equal, standing still
+                                 beats stepping, so it settles rather than
+                                 drifting around the band.
+
+    `prefer` is what keeps hold_distance and enforce_distance different, and
+    they are different on purpose: hold_distance is happy anywhere in the
+    band, while enforce_distance parks at the FAR edge so there is a tile of
+    slack for the monster to eat before the floor is touched.
+    """
+    blocked = set(blocked or ())
+    best = None
+    # Staying put goes LAST on purpose. It used to go first, where ties
+    # fell to it by accident of order and the explicit tiebreak below was
+    # dead weight that no test could reach. One mechanism, and it is tested.
+    for delta in [d for d in STEP_DELTAS if d not in blocked] + [(0, 0)]:
+        # The step moves US, so the offset TO the monster shrinks by it.
+        new_dx, new_dy = dx - delta[0], dy - delta[1]
+        gap = chebyshev(new_dx, new_dy)
+        score = (band_penalty(gap),
+                 misalignment(new_dx, new_dy) if KEEP_ALIGNED else 0,
+                 0 if prefer is None else abs(gap - prefer),
+                 0 if delta == (0, 0) else 1)
+        if best is None or score < best[0]:
+            best = (score, delta)
+    return None if best[1] == (0, 0) else best[1]
+
+
+# The step being watched, and the headings that have just failed.
+_align = {"tried": None, "from": None, "pinned": False}
+_walls = {}              # step delta -> time.time() when it last failed
+
+
+def forget_walls():
+    """Start a fight with no opinion about where the walls are."""
+    _walls.clear()
+    _align["tried"] = None
+    _align["from"] = None
+    _align["pinned"] = False
+
+
+def blocked_now():
+    """Headings that failed recently enough to still be worth avoiding.
+
+    Expiring them here rather than on a timer means the clock is read at the
+    only moment it matters, and the set can never hold something stale.
+    """
+    cutoff = time.time() - WALL_MEMORY_MS / 1000.0
+    for delta in [d for d, when in list(_walls.items()) if when < cutoff]:
+        del _walls[delta]
+    return set(_walls)
+
+
+def settle_last_step():
+    """Judge the previous step, now the server has had a tick to answer.
+
+    It did not move us, so it is a wall. That is the only thing recorded
+    here: a heading is never CHOSEN while it is remembered, so a step that
+    works can only ever be one this function has no opinion about, and
+    "clear it on success" would be a line that can never run. Forgetting is
+    WALL_MEMORY_MS's job and nothing else's.
+    """
+    delta = _align["tried"]
+    if delta is None:
+        return
+    _align["tried"] = None
+    if (Player.Position.X, Player.Position.Y) == _align["from"]:
+        _walls[delta] = time.time()
+
+
+def take_step(delta):
+    """One step, remembered so a wall can be noticed on the NEXT call."""
+    _align["from"] = (Player.Position.X, Player.Position.Y)
+    _align["tried"] = delta
+    return step(DELTA_DIRECTION[delta])
+
+
+def best_flee_offset(dx, dy, blocked=None):
+    """The step that gains the most ground, ignoring the band and the line.
+
+    Fleeing wants every tile it can get, and at low health the worst thing
+    available is to spend the whole twenty seconds walking into one wall.
+    """
+    blocked = set(blocked or ())
+    best = None
+    for delta in [d for d in STEP_DELTAS if d not in blocked]:
+        score = (-chebyshev(dx - delta[0], dy - delta[1]), delta)
+        if best is None or score < best[0]:
+            best = (score, delta)
+    return None if best is None else best[1]
+
+
+def correct_position(mob, prefer=None):
+    """Take at most ONE step towards somewhere we can cast from.
+
+    True once there is nothing left to correct - which includes being boxed
+    in, because flailing at a wall is not a correction. One step per call is
+    what makes this safe to run from inside a cast: it never blocks, and the
+    caller comes back in KITE_TICK_MS.
+    """
+    settle_last_step()
+
+    dx, dy = offset_to(mob)
+    blocked = blocked_now()
+    delta = best_step_offset(dx, dy, blocked=blocked, prefer=prefer)
+
+    if delta is None:
+        # Boxed in and still not where we want to be: every heading worth
+        # taking has just failed. Say it ONCE - this is the "we get stuck
+        # against a wall" case, and it should be visible rather than silent -
+        # then cast from here until something moves.
+        if blocked and not _align["pinned"] and position_status(mob) != "ready":
+            _align["pinned"] = True
+            log("Pinned against something - every way out of this tile is "
+                "blocked. Casting from here until it moves.", HUE_WARN)
+        return True
+
+    _align["pinned"] = False
+    take_step(delta)
+    return False
+
+
+def position_status(mob, needs_line=True):
+    """What, if anything, is wrong with where we are standing.
+
+        "ready"   cast away
+        "band"    wrong distance - a cast from here is refused or wasted
+        "line"    right distance, wrong line - the cast would simply miss
+
+    The two faults are kept apart because they are not equally bad, and the
+    fight treats them differently: it will never cast from outside the band,
+    but after ALIGN_TIMEOUT_MS it WILL cast from off the line, because a
+    wasted cast beats a fight that stands still until it times out.
+    """
+    dx, dy = offset_to(mob)
+    gap = chebyshev(dx, dy)
+    if band_penalty(gap) or gap > MAX_CAST_DISTANCE:
+        return "band"
+    if KEEP_ALIGNED and needs_line and not aligned(dx, dy):
+        return "line"
+    return "ready"
+
+
+def spell_needs_line(spell):
+    """Does this spell only fire along the eight headings?"""
+    return bool(spell.get("line")) if spell else False
+
+
+def hold_distance(mob):
+    """One correction step. True if we are standing somewhere we can cast.
+
+    "Somewhere we can cast" is two things now rather than one - inside the
+    band AND on one of Nether Blast's eight lines - and both are corrected
+    by the same single step. See best_step_offset.
+    """
+    if not correct_position(mob):
         Misc.Pause(MOVE_PAUSE_MS)
         return False
-    return gap <= MAX_CAST_DISTANCE
+    return chebyshev(*offset_to(mob)) <= MAX_CAST_DISTANCE
 
 
 def enforce_distance(serial):
@@ -784,11 +1175,7 @@ def enforce_distance(serial):
     mob = Mobiles.FindBySerial(serial)
     if mob is None:
         return False
-    gap = distance_to(mob)
-    if gap < DISTANCE_MAX:
-        step_away_from(mob)
-    elif gap > DISTANCE_MAX:
-        step_toward(mob)
+    correct_position(mob, prefer=DISTANCE_MAX)
     return True
 
 
@@ -827,14 +1214,22 @@ def wait_for_cursor(serial, timeout_ms):
 def flee_from(mob):
     """Put real distance between us and it."""
     log("Breaking off - running to %d tiles." % FLEE_DISTANCE, HUE_BAD)
-    deadline = time.time() + 20.0
+    deadline = time.time() + FLEE_TIMEOUT_MS / 1000.0
     while time.time() < deadline:
         fresh = Mobiles.FindBySerial(mob.Serial)
         if fresh is None:
             return True
         if distance_to(fresh) >= FLEE_DISTANCE:
             return True
-        step_away_from(fresh)
+        # Wall-aware, because this runs at low health and a flee that spends
+        # its whole FLEE_TIMEOUT_MS pushing into one wall is how a character
+        # dies.
+        settle_last_step()
+        delta = best_flee_offset(*offset_to(fresh), blocked=blocked_now())
+        if delta is None:
+            step_away_from(fresh)     # boxed in; try anything at all
+        else:
+            take_step(delta)
         Misc.Pause(MOVE_PAUSE_MS)
     return False
 
@@ -1795,6 +2190,181 @@ def wait_for_mana(spell, mob):
 
 
 # =============================================================================
+# DISCORDANCE  -  modelled on FillTameDeeds.py's Peacemaking, which works
+# =============================================================================
+
+def find_instrument():
+    """An instrument in the pack, or None.
+
+    Checked BEFORE the skill is used, because without one Discordance fails
+    with no message whatsoever: the script would play, wait, see nothing and
+    report a plain failure for ever. That silence is the whole reason this
+    function exists.
+    """
+    backpack = Player.Backpack
+    if backpack is None:
+        return None
+    for item in list(getattr(backpack, "Contains", None) or []):
+        try:
+            if int(item.ItemID) in INSTRUMENT_IDS:
+                return item
+        except Exception:
+            continue
+    return None
+
+
+def discord_unknown(seen):
+    """Say what the server said when none of the fragments matched it.
+
+    The wording in section 2B is UNCONFIRMED, so the failure that matters is
+    not "the song failed" but "this script cannot tell what happened". One
+    run with this in the journal is enough to fix it.
+    """
+    lines = [line for line in seen if line.strip()]
+    if not lines:
+        return
+    log("Discordance: none of the DISCORD_MSG_* fragments matched. The "
+        "server said:", HUE_WARN)
+    for line in lines[-6:]:
+        log("    %s" % line, HUE_WARN)
+    log("  Put a distinctive piece of the right line into the matching "
+        "DISCORD_MSG_* list in section 2B and it will be understood.",
+        HUE_WARN)
+
+
+def discord_target(serial):
+    """Play Discordance at the monster. What happened, as a word.
+
+        "discorded"     it worked, or it was already in discord
+        "hopeless"      it can never be discorded - stop trying
+        "failed"        this attempt failed; another may work
+        "noinstrument"  nothing in the pack to play
+        "lost"          the monster is gone
+
+    TWO CURSORS ARE POSSIBLE. The server remembers which instrument you play
+    and only asks "What instrument shall you play?" when that one is not in
+    your pack, so the picker is answered if it appears and ignored when it
+    does not. Straight from FillTameDeeds.py, where both paths are confirmed.
+
+    KITES THROUGHOUT, like every other wait in this fight. Playing takes a
+    couple of seconds and the monster walks for all of them, so standing
+    still for the song would hand it the melee range the whole script exists
+    to deny it.
+    """
+    if find_instrument() is None:
+        return "noinstrument"
+    if Mobiles.FindBySerial(serial) is None:
+        return "lost"
+    if not clear_cursor():
+        log("A target cursor is stuck open; cannot play cleanly.", HUE_BAD)
+        return "failed"
+
+    new_lines()                       # drop stale lines; read from here on
+    seen = []
+
+    try:
+        Player.UseSkill(DISCORD_SKILL)
+    except Exception as exc:
+        log("Could not use %r (%s). Check DISCORD_SKILL, or set "
+            "DISCORD_ENABLED = False." % (DISCORD_SKILL, exc), HUE_BAD)
+        return "failed"
+
+    if not wait_for_cursor(serial, CAST_TIMEOUT_MS):
+        clear_cursor()
+        return "lost" if Mobiles.FindBySerial(serial) is None else "failed"
+
+    # If THIS cursor is the instrument picker, answer it with the instrument
+    # and wait for the second one - the cursor that asks who to play at.
+    seen.extend(new_lines())
+    if lines_match(seen, [DISCORD_PICK_INSTRUMENT]):
+        instrument = find_instrument()
+        if instrument is None:
+            clear_cursor()
+            return "noinstrument"
+        Target.TargetExecute(int(instrument.Serial))
+        kite_pause(serial, DISCORD_SETTLE_MS)
+        if not wait_for_cursor(serial, CAST_TIMEOUT_MS):
+            clear_cursor()
+            return "failed"
+
+    if Mobiles.FindBySerial(serial) is None:
+        clear_cursor()
+        return "lost"
+    try:
+        Target.TargetExecute(serial)
+    except Exception as exc:
+        log("Could not aim the song (%s)." % exc, HUE_BAD)
+        clear_cursor()
+        return "failed"
+
+    deadline = time.time() + DISCORD_RESULT_MS / 1000.0
+    while time.time() < deadline:
+        if not enforce_distance(serial):
+            return "lost"
+        seen.extend(new_lines())
+        if (lines_match(seen, DISCORD_MSG_SUCCESS)
+                or lines_match(seen, DISCORD_MSG_ALREADY)):
+            return "discorded"
+        if lines_match(seen, DISCORD_MSG_HOPELESS):
+            return "hopeless"
+        if lines_match(seen, DISCORD_MSG_NO_INSTRUMENT):
+            return "noinstrument"
+        if lines_match(seen, DISCORD_MSG_FAILED):
+            return "failed"
+        Misc.Pause(KITE_TICK_MS)
+
+    clear_cursor()
+    discord_unknown(seen)
+    return "failed"
+
+
+def discord_due(state):
+    """Is it time to play Discordance? `state` is the fight's own record."""
+    if not DISCORD_ENABLED or state["done"]:
+        return False
+    if not state["landed"]:
+        return state["tries"] < max(1, DISCORD_ATTEMPTS)
+    if DISCORD_RECAST_MS <= 0:
+        return False
+    return (time.time() - state["at"]) * 1000.0 >= DISCORD_RECAST_MS
+
+
+def play_discord(state, serial):
+    """One attempt, and what it means for the rest of the fight.
+
+    Answers the word discord_target gave, which the fight does NOT act on:
+    the song is an advantage to take, never a gate to put the kill behind,
+    and a monster that went away is caught at the top of the fight loop like
+    any other - the only place in this script that decides it is gone. The
+    word is here to be read in a test and in the log.
+    """
+    state["tries"] += 1
+    result = discord_target(serial)
+    state["at"] = time.time()
+
+    if result == "discorded":
+        state["landed"] = True
+        state["tries"] = 0            # so a recast gets its own attempts
+        log("%s is discorded." % TARGET_NAME, HUE_GOOD)
+    elif result == "hopeless":
+        state["done"] = True
+        log("It cannot be discorded - fighting it as it is.", HUE_WARN)
+    elif result == "noinstrument":
+        state["done"] = True
+        log("No instrument in your pack, so Discordance does nothing - it "
+            "fails silently without one. Carry a lute or drums, or set "
+            "DISCORD_ENABLED = False.", HUE_WARN)
+    elif result == "failed":
+        debug("Discordance attempt %d of %d failed."
+              % (state["tries"], max(1, DISCORD_ATTEMPTS)), HUE_WARN)
+        if state["tries"] >= max(1, DISCORD_ATTEMPTS):
+            state["done"] = True
+            log("Discordance did not take in %d attempts - getting on with "
+                "the fight." % state["tries"], HUE_WARN)
+    return result
+
+
+# =============================================================================
 # THE FIGHT
 # =============================================================================
 
@@ -1826,6 +2396,10 @@ def fight(mob):
     opened = False
     last_opener = 0.0
     missing_since = None
+    discord = {"tries": 0, "landed": False, "done": False, "at": 0.0}
+    forget_walls()            # last fight's walls were somewhere else
+    align_since = None
+    align_said = False
 
     while time.time() < deadline:
         if Player.IsGhost:
@@ -1866,16 +2440,45 @@ def fight(mob):
             flee_from(current)
             return "fled"
 
-        # Position first: there is no point casting from the wrong range.
-        if not hold_distance(current):
+        # THE SONG FIRST, before a spell is ever cast at it. Whatever it
+        # answers the fight carries straight on - see play_discord.
+        if discord_due(discord):
+            play_discord(discord, serial)
             continue
 
-        # The opener, then the attack spell on repeat.
+        # Which spell is next decides how fussy the positioning has to be,
+        # so it is chosen BEFORE the position is judged rather than after.
         want_opener = not opened or (
             OPENER_RECAST_MS > 0 and
             (time.time() - last_opener) * 1000.0 >= OPENER_RECAST_MS)
 
         spell = SPELL_OPENER if want_opener else SPELL_ATTACK
+
+        # Position: no point casting from the wrong range, and with a spell
+        # that only fires on eight headings, no point casting off them.
+        status = position_status(current, spell_needs_line(spell))
+        if status == "band":
+            align_since = None
+            hold_distance(current)
+            continue
+        if status == "line":
+            # Give it a bounded while to line up, then cast anyway. A cast
+            # that misses costs mana; a fight that never casts costs the
+            # whole FIGHT_TIMEOUT_MS, and walls are real in Covetous.
+            if align_since is None:
+                align_since = time.time()
+            if (time.time() - align_since) * 1000.0 < ALIGN_TIMEOUT_MS:
+                hold_distance(current)
+                continue
+            if not align_said:
+                align_said = True
+                log("Could not get onto one of %s's eight lines within "
+                    "%.1fs - casting anyway. Either there are walls in the "
+                    "way or it is moving faster than one step per "
+                    "correction."
+                    % (spell["name"], ALIGN_TIMEOUT_MS / 1000.0), HUE_WARN)
+        else:
+            align_since = None
 
         if spell.get("mana") and Player.Mana < spell["mana"]:
             if not wait_for_mana(spell, current):
@@ -1896,7 +2499,10 @@ def fight(mob):
             debug("Out of range or line of sight - closing.", HUE_WARN)
             fresh = Mobiles.FindBySerial(serial)
             if fresh is not None:
-                step_toward(fresh)
+                # Through the scorer rather than straight at it, so closing
+                # the gap avoids the walls we already know about and lines
+                # up on the way in instead of arriving and then shuffling.
+                correct_position(fresh)
                 Misc.Pause(MOVE_PAUSE_MS)
         elif result == "mana":
             if not wait_for_mana(spell, current):
@@ -1972,6 +2578,39 @@ def preflight():
 
     log("Holding %d-%d tiles, re-checked every %dms including mid-cast."
         % (DISTANCE_MIN, DISTANCE_MAX, KITE_TICK_MS))
+    if KEEP_ALIGNED:
+        lined = [s["name"] for s in (SPELL_OPENER, SPELL_ATTACK)
+                 if spell_needs_line(s)]
+        if lined:
+            log("  Also lining up on one of the EIGHT headings for %s - it "
+                "fires on lines only, so anything off them is not hit. Gives "
+                "up after %.1fs and casts anyway."
+                % (" and ".join(lined), ALIGN_TIMEOUT_MS / 1000.0))
+        else:
+            log("  KEEP_ALIGNED is on but no spell has \"line\": True, so "
+                "nothing lines up. Set it on the spell that needs it.",
+                HUE_WARN)
+    else:
+        log("  KEEP_ALIGNED is OFF - casting from wherever the band allows, "
+            "so Nether Blast will miss whenever it is off the line.",
+            HUE_WARN)
+
+    log("  A heading that does not move the character is treated as a wall "
+        "and left out of the next %gs of choices, so a pin against a wall "
+        "slides along it instead of pushing into it."
+        % (WALL_MEMORY_MS / 1000.0))
+
+    if DISCORD_ENABLED:
+        instrument = find_instrument()
+        log("Discordance: played on it when it spawns, up to %d attempt(s), "
+            "then the fight goes on either way.%s"
+            % (max(1, DISCORD_ATTEMPTS),
+               "" if instrument is not None
+               else "  WARNING: no instrument in your pack, and without one "
+                    "the skill fails SILENTLY - carry a lute or drums."),
+            HUE_WARN if instrument is None else HUE_INFO)
+    else:
+        log("Discordance: off.")
     if FLEE_AT_HITS_PERCENT > 0:
         log("Will break off below %d%% health." % FLEE_AT_HITS_PERCENT)
     else:

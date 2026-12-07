@@ -1,5 +1,15 @@
 # Prompt for the next session
 
+> **SUPERSEDED — written 2026-08-21 and kept as a record of that session.**
+> Everything below the line is what was true then: `harvest_runner.py` was
+> `2026-08-21.15` in five copies. It is now `2026-11-06.1` in the repo
+> and the three character copies, while the idle `…\Scripts\harvest_runner.py`
+> has been left at `2026-09-14.1` and is dozens of functions behind. For
+> the live versions, which copies exist and what each one has switched on,
+> read `CLAUDE.md`; for what changed and why, read
+> `docs/harvest-and-taming-handoff.md`. The ClassicUO crash notes further
+> down are still good.
+
 Paste this in to pick up where we left off.
 
 ---
